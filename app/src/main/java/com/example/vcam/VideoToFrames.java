@@ -108,6 +108,29 @@ public class VideoToFrames implements Runnable {
             extractor.selectTrack(trackIndex);
             MediaFormat mediaFormat = extractor.getTrackFormat(trackIndex);
             String mime = mediaFormat.getString(MediaFormat.KEY_MIME);
+            // Direct support for 1920x1080 HEVC etc: Tencent requests
+            // 1280x720 (see log: 渲染器 宽:1280 高:720 格式35),
+            // but the file may be 1920x1080. Ask the decoder to scale
+            // its output to the requested size, otherwise a 1080p
+            // buffer queued into a 720p ImageReader surface garbles.
+            int videoW = mediaFormat.containsKey(MediaFormat.KEY_WIDTH)
+                    ? mediaFormat.getInteger(MediaFormat.KEY_WIDTH) : 0;
+            int videoH = mediaFormat.containsKey(MediaFormat.KEY_HEIGHT)
+                    ? mediaFormat.getInteger(MediaFormat.KEY_HEIGHT) : 0;
+            int targetW = HookMain.c2_ori_width;
+            int targetH = HookMain.c2_ori_height;
+            XposedBridge.log("【VCAM】【decoder】mime=" + mime
+                    + " video=" + videoW + "x" + videoH
+                    + " target=" + targetW + "x" + targetH);
+            if (videoW > 0 && videoH > 0 && targetW > 0 && targetH > 0
+                    && (videoW != targetW || videoH != targetH)) {
+                mediaFormat.setInteger(MediaFormat.KEY_WIDTH, targetW);
+                mediaFormat.setInteger(MediaFormat.KEY_HEIGHT, targetH);
+                XposedBridge.log("【VCAM】【decoder】request scale "
+                        + videoW + "x" + videoH + " -> "
+                        + targetW + "x" + targetH
+                        + " (decoder may ignore this on some phones)");
+            }
             decoder = MediaCodec.createDecoderByType(mime);
             showSupportedColorFormat(decoder.getCodecInfo().getCapabilitiesForType(mime));
             if (isColorFormatSupported(decodeColorFormat, decoder.getCodecInfo().getCapabilitiesForType(mime))) {

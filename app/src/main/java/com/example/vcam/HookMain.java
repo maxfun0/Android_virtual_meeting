@@ -694,6 +694,10 @@ public class HookMain implements IXposedHookLoadPackage {
 
     // ---- Mic injection: hook AudioRecord.read() ----
     private void hookAudioRecord(final ClassLoader cl) {
+        // Diagnostic: log install once, even if mic switch is off,
+        // so "no log at all" can be distinguished from "native capture".
+        XposedBridge.log("[VCAM][mic] hook installed, micEnabled=" + AudioInjector.isMicInjectEnabled()
+                + " videoExists=" + AudioInjector.hasVideoWithAudio());
         try {
             // byte[] version
             XposedHelpers.findAndHookMethod("android.media.AudioRecord", cl,
