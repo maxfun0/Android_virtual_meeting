@@ -1,69 +1,94 @@
 package com.example.vcam;
 
+import android.content.Context;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.net.Uri;
 import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
 
 import java.io.File;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * Mic injection for android_virtual_cam.
+ * Mic injection for android_virtual_cam (Native AAudio + OpenSL ES + Java AudioRecord).
  *
- * Idea: Tencent Meeting (and most RTC apps) capture mic via
- * android.media.AudioRecord.read(...). This class hooks that path
- * (see HookMain.hookAudioRecord) and feeds PCM decoded from
- * virtual.mp4's audio track instead of the real microphone.
- *
- * Control file (same folder as virtual.mp4):
- *   mic-audio.jpg  in /DCIM/Camera1/  (or the app-private Camera1/ dir)
- *   - create it  -> inject video audio into mic
- *   - delete it  -> real mic again
- *
- * IMPORTANT: do NOT enable no-silent.jpg at the same time.
- * no-silent.jpg makes MediaPlayer play the video sound out loud
- * through the speaker. With mic injection you want the speaker
- * silent (default), otherwise you get echo / double sound.
- * Just create mic-audio.jpg, leave no-silent.jpg OFF.
- *
- * If Tencent Meeting does not call AudioRecord.read() at all
- * (it uses native AAudio / OpenSL ES / libwebrtc directly),
- * this Java hook will log nothing and do nothing. Check the
- * Xposed log for "[VCAM][mic]" - if you never see
- * "AudioRecord.read hooked", it is native capture and a
- * Java hook alone cannot fix it.
+ * Control file:
+ *   mic-audio.jpg (via OutProvider or /DCIM/Camera1/ or app-private Camera1/)
+ *   - exists -> inject virtual.mp4 audio into mic
+ *   - absent -> real mic passthrough
  */
 public class AudioInjector {
 
-    private static final String TAG = "[VCAM][mic]";
+    private static final String TAG = "VCAM_MIC";
 
-    // Decoded PCM queue. Each element is a chunk of 16-bit PCM,
-    // mono, at targetSampleRate, little-endian.
+    // Decoded PCM queue: 16-bit signed PCM, interleaved targetChannels, targetSampleRate, little-endian.
     private static final LinkedBlockingQueue<byte[]> pcmQueue =
             new LinkedBlockingQueue<>(64);
 
+    private static final AtomicBoolean nativeLoaded = new AtomicBoolean(false);
+    private static final AtomicInteger resetSeq = new AtomicInteger(0);
+    private static final Object fillLock = new Object();
+
+    private static volatile Context appContext = null;
     private static volatile Thread decodeThread = null;
     private static volatile boolean running = false;
+    private static volatile boolean resetRequested = false;
+
     private static volatile int targetSampleRate = 16000;
+    private static volatile int targetChannels = 1;
     private static volatile int sourceSampleRate = 44100;
     private static volatile int sourceChannels = 2;
 
-    // leftover bytes from the last queue chunk, for fill()
+    // Guarded by fillLock
     private static byte[] leftover = null;
     private static int leftoverPos = 0;
+    private static int seenResetSeq = 0;
 
     private static volatile boolean loggedFirstRead = false;
     private static volatile long lastEnabledCheck = 0;
     private static volatile boolean lastEnabled = false;
+    private static volatile long lastVideoCheck = 0;
+    private static volatile boolean lastVideoExists = false;
+
+    public static native void nativeInit();
+
+    public static void loadNativeOnce() {
+        if (!nativeLoaded.compareAndSet(false, true)) return;
+        try {
+            System.loadLibrary("shadowhook");
+        } catch (Throwable ignored) {
+        }
+        try {
+            System.loadLibrary("vcam_audio");
+            nativeInit();
+            Log.i(TAG, "libvcam_audio.so loaded & initialized");
+        } catch (Throwable t) {
+            Log.w(TAG, "load native audio hook failed: " + t);
+            try {
+                XposedBridge.log("[VCAM][mic] load native failed: " + t);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    public static void initContext(Context ctx) {
+        if (ctx != null) {
+            appContext = ctx.getApplicationContext();
+        }
+    }
 
     public static String baseDir() {
-        // HookMain.video_path is set in Instrumentation hook,
-        // it may be the private dir for apps without storage perm.
         try {
             if (HookMain.video_path != null && !HookMain.video_path.isEmpty()) {
                 return HookMain.video_path;
@@ -73,17 +98,40 @@ public class AudioInjector {
         return Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/";
     }
 
+    private static ParcelFileDescriptor openProviderPfd(String name) {
+        if (appContext != null) {
+            try {
+                return appContext.getContentResolver().openFileDescriptor(
+                        Uri.parse("content://com.example.vcam.out/" + name), "r");
+            } catch (Throwable ignored) {
+            }
+        }
+        return null;
+    }
+
+    private static boolean providerFileExists(String name) {
+        ParcelFileDescriptor pfd = openProviderPfd(name);
+        if (pfd != null) {
+            try { pfd.close(); } catch (Throwable ignored) {}
+            return true;
+        }
+        return false;
+    }
+
     public static boolean isMicInjectEnabled() {
         long now = System.currentTimeMillis();
-        // cache for 500ms, file.exists() on every read() is wasteful
         if (now - lastEnabledCheck < 500) return lastEnabled;
         lastEnabledCheck = now;
         try {
-            File disable = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/disable.jpg");
-            if (disable.exists()) {
+            if (providerFileExists("disable.jpg")
+                    || new File(Environment.getExternalStorageDirectory().getPath()
+                            + "/DCIM/Camera1/disable.jpg").exists()) {
                 lastEnabled = false;
                 return false;
+            }
+            if (providerFileExists("mic-audio.jpg")) {
+                lastEnabled = true;
+                return true;
             }
             File f1 = new File(baseDir() + "mic-audio.jpg");
             File f2 = new File(Environment.getExternalStorageDirectory().getPath()
@@ -97,32 +145,57 @@ public class AudioInjector {
     }
 
     public static boolean hasVideoWithAudio() {
+        long now = System.currentTimeMillis();
+        if (now - lastVideoCheck < 500) return lastVideoExists;
+        lastVideoCheck = now;
         try {
-            return new File(baseDir() + "virtual.mp4").exists();
-        } catch (Throwable t) {
-            return false;
+            if (providerFileExists("virtual.mp4")) {
+                lastVideoExists = true;
+                return true;
+            }
+            if (new File(baseDir() + "virtual.mp4").exists()) {
+                lastVideoExists = true;
+                return true;
+            }
+            if (new File(Environment.getExternalStorageDirectory().getPath()
+                    + "/DCIM/Camera1/virtual.mp4").exists()) {
+                lastVideoExists = true;
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        lastVideoExists = false;
+        return false;
+    }
+
+    public static void seekToStart() {
+        if (running) {
+            resetRequested = true;
+            resetSeq.incrementAndGet();
         }
     }
 
     public static synchronized void ensureStarted(int targetRate) {
+        ensureStarted(targetRate, 1);
+    }
+
+    public static synchronized void ensureStarted(int targetRate, int targetCh) {
         if (targetRate <= 0) targetRate = 16000;
-        if (running && targetRate == targetSampleRate && decodeThread != null && decodeThread.isAlive()) {
+        if (targetCh <= 0) targetCh = 1;
+        if (running && targetRate == targetSampleRate && targetCh == targetChannels
+                && decodeThread != null && decodeThread.isAlive()) {
             return;
         }
         stopLocked();
         targetSampleRate = targetRate;
+        targetChannels = targetCh;
         running = true;
+        resetRequested = false;
         pcmQueue.clear();
-        leftover = null;
-        leftoverPos = 0;
-        decodeThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                decodeLoop();
-            }
-        }, "vcam-mic-decode");
+        resetSeq.incrementAndGet();
+        decodeThread = new Thread(AudioInjector::decodeLoop, "vcam-mic-decode");
         decodeThread.start();
-        XposedBridge.log(TAG + " started, target=" + targetRate + "Hz, video=" + baseDir() + "virtual.mp4");
+        Log.i(TAG, "started, target=" + targetRate + "Hz ch=" + targetCh);
     }
 
     public static synchronized void stopLocked() {
@@ -132,45 +205,102 @@ public class AudioInjector {
             decodeThread = null;
         }
         pcmQueue.clear();
+        resetSeq.incrementAndGet();
+    }
+
+    // ---- JNI entry point for Native AAudio / OpenSL ES hooks ----
+
+    /**
+     * Pull virtual PCM into native byte array.
+     * Uses non-blocking queue poll so real-time audio callback threads never stall.
+     *
+     * @param format 1 = PCM_I16, 2 = PCM_FLOAT
+     */
+    public static boolean pullPcmForNative(byte[] out, int lenBytes, int sampleRate, int channels, int format) {
+        if (!isMicInjectEnabled() || !hasVideoWithAudio() || lenBytes <= 0 || out == null || out.length < lenBytes) {
+            return false;
+        }
+        try {
+            ensureStarted(sampleRate, channels);
+            if (format == 2) { // PCM_FLOAT
+                int numSamples = lenBytes / 4;
+                byte[] pcm16 = new byte[numSamples * 2];
+                int nBytes = fillBytesInternal(pcm16, 0, pcm16.length, false);
+                int validSamples = nBytes / 2;
+                FloatBuffer fb = ByteBuffer.wrap(out, 0, lenBytes)
+                        .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                for (int i = 0; i < validSamples; i++) {
+                    short s = (short) ((pcm16[i * 2 + 1] << 8) | (pcm16[i * 2] & 0xFF));
+                    fb.put(s / 32768.0f);
+                }
+                for (int i = validSamples; i < numSamples; i++) {
+                    fb.put(0.0f);
+                }
+            } else { // PCM_I16
+                int n = fillBytesInternal(out, 0, lenBytes, false);
+                for (int i = n; i < lenBytes; i++) {
+                    out[i] = 0;
+                }
+            }
+            logFirstRead("native", sampleRate, channels, lenBytes);
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "pullPcmForNative error: " + t);
+            return false;
+        }
     }
 
     // ---- fill helpers, called from AudioRecord.read hooks ----
 
-    /** Fill out[offset..offset+len) with injected PCM. Returns len, or -1 if not running. */
     public static int fillBytes(byte[] out, int offset, int len) {
+        return fillBytesInternal(out, offset, len, true);
+    }
+
+    private static int fillBytesInternal(byte[] out, int offset, int len, boolean allowShortWait) {
         if (len <= 0) return 0;
-        int filled = 0;
-        while (filled < len) {
-            if (leftover != null && leftoverPos < leftover.length) {
-                int n = Math.min(len - filled, leftover.length - leftoverPos);
-                System.arraycopy(leftover, leftoverPos, out, offset + filled, n);
-                leftoverPos += n;
-                filled += n;
-                if (leftoverPos >= leftover.length) {
-                    leftover = null;
-                    leftoverPos = 0;
+        synchronized (fillLock) {
+            int curSeq = resetSeq.get();
+            if (seenResetSeq != curSeq) {
+                leftover = null;
+                leftoverPos = 0;
+                seenResetSeq = curSeq;
+            }
+            int filled = 0;
+            while (filled < len) {
+                if (leftover != null && leftoverPos < leftover.length) {
+                    int n = Math.min(len - filled, leftover.length - leftoverPos);
+                    System.arraycopy(leftover, leftoverPos, out, offset + filled, n);
+                    leftoverPos += n;
+                    filled += n;
+                    if (leftoverPos >= leftover.length) {
+                        leftover = null;
+                        leftoverPos = 0;
+                    }
+                    continue;
                 }
-                continue;
+                byte[] chunk;
+                if (allowShortWait) {
+                    try {
+                        chunk = pcmQueue.poll(10, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                } else {
+                    chunk = pcmQueue.poll();
+                }
+                if (chunk == null) {
+                    // Decoder warming up or no audio track: pad remaining bytes with silence
+                    for (int i = filled; i < len; i++) {
+                        out[offset + i] = 0;
+                    }
+                    filled = len;
+                    break;
+                }
+                leftover = chunk;
+                leftoverPos = 0;
             }
-            byte[] chunk;
-            try {
-                chunk = pcmQueue.poll(200, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                break;
-            }
-            if (chunk == null) {
-                // decoder stalled / no audio track: fill silence so
-                // the caller does not block forever
-                if (!running) break;
-                int n = Math.min(len - filled, 1024);
-                for (int i = 0; i < n; i++) out[offset + filled + i] = 0;
-                filled += n;
-                continue;
-            }
-            leftover = chunk;
-            leftoverPos = 0;
+            return filled;
         }
-        return filled;
     }
 
     public static int fillShorts(short[] out, int offset, int lenShorts) {
@@ -185,14 +315,31 @@ public class AudioInjector {
         return nShorts;
     }
 
+    public static int fillFloats(float[] out, int offset, int lenFloats) {
+        byte[] tmp = new byte[lenFloats * 2];
+        int nBytes = fillBytes(tmp, 0, tmp.length);
+        int nSamples = nBytes / 2;
+        for (int i = 0; i < nSamples; i++) {
+            int lo = tmp[i * 2] & 0xFF;
+            int hi = tmp[i * 2 + 1];
+            short s = (short) ((hi << 8) | lo);
+            out[offset + i] = s / 32768.0f;
+        }
+        return nSamples;
+    }
+
     public static int fillByteBuffer(ByteBuffer buf, int len) {
         byte[] tmp = new byte[len];
         int n = fillBytes(tmp, 0, len);
         int oldPos = buf.position();
-        buf.put(tmp, 0, n);
-        // keep position semantics of AudioRecord.read(ByteBuffer):
-        // caller expects position advanced by n, which put() does.
-        // No need to restore oldPos.
+        int oldLim = buf.limit();
+        if (oldLim < n) {
+            buf.limit(Math.min(buf.capacity(), n));
+        }
+        buf.position(0);
+        buf.put(tmp, 0, Math.min(n, buf.remaining()));
+        buf.limit(oldLim);
+        buf.position(oldPos);
         return n;
     }
 
@@ -202,10 +349,20 @@ public class AudioInjector {
         while (running) {
             MediaExtractor extractor = null;
             MediaCodec decoder = null;
+            ParcelFileDescriptor pfd = null;
             try {
-                String path = baseDir() + "virtual.mp4";
                 extractor = new MediaExtractor();
-                extractor.setDataSource(path);
+                pfd = openProviderPfd("virtual.mp4");
+                if (pfd != null) {
+                    extractor.setDataSource(pfd.getFileDescriptor());
+                } else {
+                    File local = new File(baseDir() + "virtual.mp4");
+                    if (!local.exists()) {
+                        local = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/virtual.mp4");
+                    }
+                    extractor.setDataSource(local.getAbsolutePath());
+                }
+
                 int audioTrack = -1;
                 MediaFormat format = null;
                 for (int i = 0; i < extractor.getTrackCount(); i++) {
@@ -218,8 +375,7 @@ public class AudioInjector {
                     }
                 }
                 if (audioTrack < 0 || format == null) {
-                    XposedBridge.log(TAG + " no audio track in virtual.mp4, filling silence");
-                    // no audio track: just sleep and loop, fillBytes will emit silence
+                    Log.w(TAG, "no audio track in virtual.mp4, filling silence");
                     Thread.sleep(1000);
                     continue;
                 }
@@ -228,8 +384,8 @@ public class AudioInjector {
                 sourceChannels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                         ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
                 String mime = format.getString(MediaFormat.KEY_MIME);
-                XposedBridge.log(TAG + " audio track: " + mime + " " + sourceSampleRate
-                        + "Hz ch=" + sourceChannels + " -> " + targetSampleRate + "Hz mono");
+                Log.i(TAG, "audio track: " + mime + " " + sourceSampleRate
+                        + "Hz ch=" + sourceChannels + " -> " + targetSampleRate + "Hz ch=" + targetChannels);
 
                 extractor.selectTrack(audioTrack);
                 decoder = MediaCodec.createDecoderByType(mime);
@@ -240,11 +396,17 @@ public class AudioInjector {
                 boolean inputEOS = false;
                 boolean outputEOS = false;
 
-                // resampler state
-                double srcPos = 0;
-                short[] prevMono = new short[0];
-
                 while (running && !outputEOS) {
+                    if (resetRequested) {
+                        resetRequested = false;
+                        pcmQueue.clear();
+                        resetSeq.incrementAndGet();
+                        extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                        decoder.flush();
+                        inputEOS = false;
+                        outputEOS = false;
+                    }
+
                     if (!inputEOS) {
                         int inId = decoder.dequeueInputBuffer(10000);
                         if (inId >= 0) {
@@ -261,14 +423,23 @@ public class AudioInjector {
                             }
                         }
                     }
+
                     int outId = decoder.dequeueOutputBuffer(info, 10000);
-                    if (outId >= 0) {
+                    if (outId == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        MediaFormat outFmt = decoder.getOutputFormat();
+                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            sourceSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                        }
+                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            sourceChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                        }
+                        Log.i(TAG, "output format changed: " + sourceSampleRate + "Hz ch=" + sourceChannels);
+                    } else if (outId >= 0) {
                         if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputEOS = true;
                         }
                         if (info.size > 0) {
                             ByteBuffer outBuf = decoder.getOutputBuffer(outId);
-                            // copy PCM16
                             byte[] pcm = new byte[info.size];
                             int oldPos = outBuf.position();
                             int oldLim = outBuf.limit();
@@ -278,16 +449,15 @@ public class AudioInjector {
                             outBuf.position(oldPos);
                             outBuf.limit(oldLim);
 
-                            byte[] resampled = resampleToMono16(pcm, sourceSampleRate,
-                                    sourceChannels, targetSampleRate);
+                            byte[] resampled = resampleToPcm16(pcm, sourceSampleRate,
+                                    sourceChannels, targetSampleRate, targetChannels);
                             if (resampled.length > 0) {
-                                // split into ~10ms chunks (targetRate/100 * 2 bytes)
-                                int chunkBytes = Math.max(320, (targetSampleRate / 100) * 2);
+                                int chunkBytes = Math.max(320, (targetSampleRate / 100) * 2 * targetChannels);
                                 for (int off = 0; off < resampled.length && running; off += chunkBytes) {
+                                    if (resetRequested) break;
                                     int n = Math.min(chunkBytes, resampled.length - off);
                                     byte[] c = new byte[n];
                                     System.arraycopy(resampled, off, c, 0, n);
-                                    // block if queue full - this paces decoding
                                     pcmQueue.put(c);
                                 }
                             }
@@ -295,70 +465,89 @@ public class AudioInjector {
                         decoder.releaseOutputBuffer(outId, false);
                     }
                 }
-                // loop the file
                 if (running) {
                     try { Thread.sleep(50); } catch (InterruptedException ignored) {}
-                    // outer while will re-open extractor and start again
                 }
             } catch (InterruptedException e) {
                 break;
             } catch (Throwable t) {
-                XposedBridge.log(TAG + " decode error: " + t);
+                Log.w(TAG, "decode error: " + t);
                 try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
             } finally {
                 try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
                 try { if (extractor != null) extractor.release(); } catch (Throwable ignored) {}
+                try { if (pfd != null) pfd.close(); } catch (Throwable ignored) {}
             }
         }
     }
 
-    /** PCM16 interleaved -> mono PCM16 at targetRate, linear interpolation. */
-    private static byte[] resampleToMono16(byte[] pcm, int srcRate, int srcCh, int dstRate) {
-        int srcFrames = pcm.length / 2 / Math.max(1, srcCh);
+    /** PCM16 interleaved -> targetChannels PCM16 at targetRate, linear interpolation. */
+    private static byte[] resampleToPcm16(byte[] pcm, int srcRate, int srcCh, int dstRate, int dstCh) {
+        srcCh = Math.max(1, srcCh);
+        dstCh = Math.max(1, dstCh);
+        int srcFrames = pcm.length / 2 / srcCh;
         if (srcFrames <= 0) return new byte[0];
-        // mono first
-        short[] mono = new short[srcFrames];
-        for (int i = 0; i < srcFrames; i++) {
-            int sum = 0;
-            for (int ch = 0; ch < srcCh; ch++) {
-                int idx = (i * srcCh + ch) * 2;
-                int lo = pcm[idx] & 0xFF;
-                int hi = pcm[idx + 1];
-                sum += (short) ((hi << 8) | lo);
+
+        boolean preserveChannels = (srcCh == dstCh);
+        int workCh = preserveChannels ? srcCh : 1;
+        short[][] srcSamples = new short[workCh][srcFrames];
+
+        if (preserveChannels) {
+            for (int i = 0; i < srcFrames; i++) {
+                for (int ch = 0; ch < srcCh; ch++) {
+                    int idx = (i * srcCh + ch) * 2;
+                    int lo = pcm[idx] & 0xFF;
+                    int hi = pcm[idx + 1];
+                    srcSamples[ch][i] = (short) ((hi << 8) | lo);
+                }
             }
-            mono[i] = (short) (sum / Math.max(1, srcCh));
-        }
-        if (srcRate == dstRate) {
-            byte[] out = new byte[mono.length * 2];
-            for (int i = 0; i < mono.length; i++) {
-                out[i * 2] = (byte) (mono[i] & 0xFF);
-                out[i * 2 + 1] = (byte) ((mono[i] >> 8) & 0xFF);
+        } else {
+            for (int i = 0; i < srcFrames; i++) {
+                int sum = 0;
+                for (int ch = 0; ch < srcCh; ch++) {
+                    int idx = (i * srcCh + ch) * 2;
+                    int lo = pcm[idx] & 0xFF;
+                    int hi = pcm[idx + 1];
+                    sum += (short) ((hi << 8) | lo);
+                }
+                srcSamples[0][i] = (short) (sum / srcCh);
             }
-            return out;
         }
+
         double step = (double) srcRate / (double) dstRate;
-        int dstFrames = (int) (srcFrames / step);
+        int dstFrames = (srcRate == dstRate) ? srcFrames : (int) (srcFrames / step);
         if (dstFrames <= 0) return new byte[0];
-        byte[] out = new byte[dstFrames * 2];
+
+        byte[] out = new byte[dstFrames * 2 * dstCh];
         for (int i = 0; i < dstFrames; i++) {
             double pos = i * step;
             int p0 = (int) pos;
             int p1 = Math.min(p0 + 1, srcFrames - 1);
             double frac = pos - p0;
-            int v = (int) (mono[p0] * (1 - frac) + mono[p1] * frac);
-            if (v > 32767) v = 32767;
-            if (v < -32768) v = -32768;
-            out[i * 2] = (byte) (v & 0xFF);
-            out[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+
+            for (int ch = 0; ch < dstCh; ch++) {
+                int sCh = preserveChannels ? ch : 0;
+                int v;
+                if (srcRate == dstRate) {
+                    v = srcSamples[sCh][i];
+                } else {
+                    v = (int) (srcSamples[sCh][p0] * (1.0 - frac) + srcSamples[sCh][p1] * frac);
+                    if (v > 32767) v = 32767;
+                    if (v < -32768) v = -32768;
+                }
+                int outIdx = (i * dstCh + ch) * 2;
+                out[outIdx] = (byte) (v & 0xFF);
+                out[outIdx + 1] = (byte) ((v >> 8) & 0xFF);
+            }
         }
         return out;
     }
 
-    public static void logFirstRead(int sampleRate, int readBytes) {
+    public static void logFirstRead(String path, int sampleRate, int channels, int readBytes) {
         if (!loggedFirstRead) {
             loggedFirstRead = true;
-            XposedBridge.log(TAG + " AudioRecord.read hooked, sampleRate=" + sampleRate
-                    + " firstReadBytes=" + readBytes + " injecting from virtual.mp4");
+            Log.i(TAG, "mic injected via " + path + ", sampleRate=" + sampleRate
+                    + " ch=" + channels + " firstReadBytes=" + readBytes);
         }
     }
 }

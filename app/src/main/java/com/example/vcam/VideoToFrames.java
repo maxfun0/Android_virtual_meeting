@@ -40,6 +40,8 @@ public class VideoToFrames implements Runnable {
     private Throwable throwable;
     private Thread childThread;
     private Surface play_surf;
+    private int rotationDegrees = 0;
+    public void setRotationDegrees(int d) { rotationDegrees = d; }
 
     private Callback callback;
 
@@ -75,6 +77,7 @@ public class VideoToFrames implements Runnable {
 
     public void decode(String videoFilePath) throws Throwable {
         this.videoFilePath = videoFilePath;
+        
         if (childThread == null) {
             childThread = new Thread(this, "decode");
             childThread.start();
@@ -94,7 +97,7 @@ public class VideoToFrames implements Runnable {
 
     @SuppressLint("WrongConstant")
     public void videoDecode(String videoFilePath) throws IOException {
-        XposedBridge.log("【VCAM】【decoder】开始解码");
+        
         MediaExtractor extractor = null;
         MediaCodec decoder = null;
         try {
@@ -103,7 +106,7 @@ public class VideoToFrames implements Runnable {
             extractor.setDataSource(videoFilePath);
             int trackIndex = selectTrack(extractor);
             if (trackIndex < 0) {
-                XposedBridge.log("【VCAM】【decoder】No video track found in " + videoFilePath);
+                
             }
             extractor.selectTrack(trackIndex);
             MediaFormat mediaFormat = extractor.getTrackFormat(trackIndex);
@@ -119,26 +122,27 @@ public class VideoToFrames implements Runnable {
                     ? mediaFormat.getInteger(MediaFormat.KEY_HEIGHT) : 0;
             int targetW = HookMain.c2_ori_width;
             int targetH = HookMain.c2_ori_height;
-            XposedBridge.log("【VCAM】【decoder】mime=" + mime
-                    + " video=" + videoW + "x" + videoH
-                    + " target=" + targetW + "x" + targetH);
+            
             if (videoW > 0 && videoH > 0 && targetW > 0 && targetH > 0
                     && (videoW != targetW || videoH != targetH)) {
-                mediaFormat.setInteger(MediaFormat.KEY_WIDTH, targetW);
-                mediaFormat.setInteger(MediaFormat.KEY_HEIGHT, targetH);
-                XposedBridge.log("【VCAM】【decoder】request scale "
-                        + videoW + "x" + videoH + " -> "
-                        + targetW + "x" + targetH
-                        + " (decoder may ignore this on some phones)");
+                // Do NOT rewrite KEY_WIDTH/HEIGHT in the decoder format:
+                // some decoders then misinterpret stride and garble worse.
+                // The known-good hakimi build decodes the file as-is;
+                // size matching must happen before decode (adapted file
+                // at target size), not by lying to MediaCodec here.
+                
+            }
+            if (rotationDegrees != 0) {
+                mediaFormat.setInteger(MediaFormat.KEY_ROTATION, rotationDegrees);
             }
             decoder = MediaCodec.createDecoderByType(mime);
             showSupportedColorFormat(decoder.getCodecInfo().getCapabilitiesForType(mime));
             if (isColorFormatSupported(decodeColorFormat, decoder.getCodecInfo().getCapabilitiesForType(mime))) {
                 mediaFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, decodeColorFormat);
-                XposedBridge.log("【VCAM】【decoder】set decode color format to type " + decodeColorFormat);
+                
             } else {
-                Log.i(TAG, "unable to set decode color format, color format type " + decodeColorFormat + " not supported");
-                XposedBridge.log("【VCAM】【decoder】unable to set decode color format, color format type " + decodeColorFormat + " not supported");
+                
+                
             }
             decodeFramesToImage(decoder, extractor, mediaFormat);
             decoder.stop();
@@ -148,7 +152,7 @@ public class VideoToFrames implements Runnable {
                 decoder.stop();
             }
         }catch (Exception e){
-            XposedBridge.log("【VCAM】[videofile]"+ e.toString());
+            
         } finally {
             if (decoder != null) {
                 decoder.stop();
@@ -230,7 +234,7 @@ public class VideoToFrames implements Runnable {
                             try {
                                 mQueue.put(arr);
                             } catch (InterruptedException e) {
-                                XposedBridge.log("【VCAM】" + e.toString());
+                                
                             }
                         }
                         if (outputImageFormat != null) {
@@ -243,8 +247,8 @@ public class VideoToFrames implements Runnable {
                         try {
                             Thread.sleep(sleepTime);
                         } catch (InterruptedException e) {
-                            XposedBridge.log("【VCAM】" + e.toString());
-                            XposedBridge.log("【VCAM】线程延迟出错");
+                            
+                            
                         }
                     }
                     decoder.releaseOutputBuffer(outputBufferId, true);
@@ -263,7 +267,7 @@ public class VideoToFrames implements Runnable {
             String mime = format.getString(MediaFormat.KEY_MIME);
             if (mime.startsWith("video/")) {
                 if (VERBOSE) {
-                    Log.d(TAG, "Extractor selected track " + i + " (" + mime + "): " + format);
+                    
                 }
                 return i;
             }
@@ -296,7 +300,7 @@ public class VideoToFrames implements Runnable {
         Image.Plane[] planes = image.getPlanes();
         byte[] data = new byte[width * height * ImageFormat.getBitsPerPixel(format) / 8];
         byte[] rowData = new byte[planes[0].getRowStride()];
-        if (VERBOSE) Log.v(TAG, "get data from " + planes.length + " planes");
+        if (VERBOSE) ;
         int channelOffset = 0;
         int outputStride = 1;
         for (int i = 0; i < planes.length; i++) {
@@ -328,11 +332,11 @@ public class VideoToFrames implements Runnable {
             int rowStride = planes[i].getRowStride();
             int pixelStride = planes[i].getPixelStride();
             if (VERBOSE) {
-                Log.v(TAG, "pixelStride " + pixelStride);
-                Log.v(TAG, "rowStride " + rowStride);
-                Log.v(TAG, "width " + width);
-                Log.v(TAG, "height " + height);
-                Log.v(TAG, "buffer size " + buffer.remaining());
+                
+                
+                
+                
+                
             }
             int shift = (i == 0) ? 0 : 1;
             int w = width >> shift;
@@ -356,7 +360,7 @@ public class VideoToFrames implements Runnable {
                     buffer.position(buffer.position() + rowStride - length);
                 }
             }
-            if (VERBOSE) Log.v(TAG, "Finished reading data from plane " + i);
+            if (VERBOSE) ;
         }
         return data;
     }
