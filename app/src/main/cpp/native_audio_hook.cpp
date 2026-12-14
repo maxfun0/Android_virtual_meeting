@@ -412,7 +412,7 @@ static SLresult hook_sles_CreateAudioRecorder(
 #ifdef SL_ANDROID_DATAFORMAT_PCM_EX
             else if (fmtType == SL_ANDROID_DATAFORMAT_PCM_EX) {
                 const auto *pcm = static_cast<const SLAndroidDataFormat_PCM_EX *>(pAudioSnk->pFormat);
-                if (pcm->samplesPerSec > 0) cfg.sample_rate = static_cast<int32_t>(pcm->samplesPerSec / 1000);
+                if (pcm->sampleRate > 0) cfg.sample_rate = static_cast<int32_t>(pcm->sampleRate / 1000);
                 if (pcm->numChannels > 0) cfg.channel_count = static_cast<int32_t>(pcm->numChannels);
                 cfg.format = (pcm->representation == SL_ANDROID_PCM_REPRESENTATION_FLOAT) ? 2 : 1;
             }

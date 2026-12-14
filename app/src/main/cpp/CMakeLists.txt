@@ -9,4 +9,5 @@ target_link_libraries(
     vcam_audio
     shadowhook::shadowhook
     log
+    dl
 )
