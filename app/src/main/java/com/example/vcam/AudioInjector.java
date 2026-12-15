@@ -1,6 +1,7 @@
 package com.example.vcam;
 
 import android.content.Context;
+import android.media.AudioFormat;
 import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
@@ -35,8 +36,6 @@ public class AudioInjector {
     private static final AtomicInteger resetSeq = new AtomicInteger(0);
     private static final Object fillLock = new Object();
 
-    // Tracks nested Java AudioRecord.read() calls so 3-arg->4-arg delegation
-    // and Java->libaudioclient never double-consume PCM.
     private static final ThreadLocal<Integer> javaReadDepth = new ThreadLocal<>();
 
     private static volatile Context appContext = null;
@@ -48,6 +47,11 @@ public class AudioInjector {
     private static volatile int targetChannels = 1;
     private static volatile int sourceSampleRate = 44100;
     private static volatile int sourceChannels = 2;
+    private static volatile int sourcePcmEncoding = AudioFormat.ENCODING_PCM_16BIT;
+
+    // Diagnostics (read by native stats logger)
+    private static final AtomicInteger statRawDecPeak = new AtomicInteger(0);
+    private static final AtomicInteger statUnderrun = new AtomicInteger(0);
 
     // Guarded by fillLock
     private static byte[] leftover = null;
@@ -77,6 +81,18 @@ public class AudioInjector {
             XposedBridge.log("[VCAM][native] " + msg);
         } catch (Throwable ignored) {
         }
+    }
+
+    public static int consumeRawDecPeak() {
+        return statRawDecPeak.getAndSet(0);
+    }
+
+    public static int consumeUnderrunCount() {
+        return statUnderrun.getAndSet(0);
+    }
+
+    public static int getSourcePcmEncoding() {
+        return sourcePcmEncoding;
     }
 
     public static int enterJavaRead() {
@@ -179,7 +195,6 @@ public class AudioInjector {
     public static void initContext(Context ctx) {
         if (ctx != null) {
             appContext = ctx.getApplicationContext();
-            // Reset caches now that ContentProvider access is available
             lastEnabledCheck = 0;
             lastVideoCheck = 0;
             loggedSkipOnce = false;
@@ -310,13 +325,7 @@ public class AudioInjector {
 
     // ---- JNI entry point for Native AAudio / OpenSL ES / libaudioclient hooks ----
 
-    /**
-     * Pull virtual PCM into native byte array.
-     * @param format 1 = PCM_I16, 2 = PCM_FLOAT
-     * @param source 1 = AAudio, 2 = OpenSL ES, 3 = libaudioclient
-     */
     public static boolean pullPcmForNative(byte[] out, int lenBytes, int sampleRate, int channels, int format, int source) {
-        // If libaudioclient::read was invoked by Java AudioRecord.read, let the Java hook handle it once.
         if (source == 3 && isInJavaRead()) {
             return false;
         }
@@ -401,6 +410,7 @@ public class AudioInjector {
                     chunk = pcmQueue.poll();
                 }
                 if (chunk == null) {
+                    statUnderrun.incrementAndGet();
                     for (int i = filled; i < len; i++) {
                         out[offset + i] = 0;
                     }
@@ -456,6 +466,53 @@ public class AudioInjector {
 
     // ---- decode ----
 
+    private static void updateRawDecPeak(int peak) {
+        while (true) {
+            int cur = statRawDecPeak.get();
+            if (peak <= cur) return;
+            if (statRawDecPeak.compareAndSet(cur, peak)) return;
+        }
+    }
+
+    private static short[] decodeRawToShorts(byte[] pcm, int pcmEnc) {
+        if (pcmEnc == AudioFormat.ENCODING_PCM_FLOAT) {
+            int n = pcm.length / 4;
+            short[] s = new short[n];
+            ByteBuffer bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n; i++) {
+                float f = bb.getFloat();
+                if (f > 1.0f) f = 1.0f;
+                if (f < -1.0f) f = -1.0f;
+                s[i] = (short) (f * 32767.0f);
+            }
+            return s;
+        } else if (pcmEnc == AudioFormat.ENCODING_PCM_8BIT) {
+            short[] s = new short[pcm.length];
+            for (int i = 0; i < pcm.length; i++) {
+                int u = pcm[i] & 0xFF;
+                s[i] = (short) ((u - 128) << 8);
+            }
+            return s;
+        } else if (pcmEnc == 22) { // AudioFormat.ENCODING_PCM_32BIT (API 31+)
+            int n = pcm.length / 4;
+            short[] s = new short[n];
+            ByteBuffer bb = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN);
+            for (int i = 0; i < n; i++) {
+                s[i] = (short) (bb.getInt() >> 16);
+            }
+            return s;
+        } else { // ENCODING_PCM_16BIT
+            int n = pcm.length / 2;
+            short[] s = new short[n];
+            for (int i = 0; i < n; i++) {
+                int lo = pcm[i * 2] & 0xFF;
+                int hi = pcm[i * 2 + 1];
+                s[i] = (short) ((hi << 8) | lo);
+            }
+            return s;
+        }
+    }
+
     private static void decodeLoop() {
         while (running) {
             MediaExtractor extractor = null;
@@ -494,9 +551,12 @@ public class AudioInjector {
                         ? format.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
                 sourceChannels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                         ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+                sourcePcmEncoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
+                        ? format.getInteger(MediaFormat.KEY_PCM_ENCODING) : AudioFormat.ENCODING_PCM_16BIT;
                 String mime = format.getString(MediaFormat.KEY_MIME);
                 logInfo("audio track: " + mime + " " + sourceSampleRate
-                        + "Hz ch=" + sourceChannels + " -> " + targetSampleRate + "Hz ch=" + targetChannels);
+                        + "Hz ch=" + sourceChannels + " enc=" + sourcePcmEncoding
+                        + " -> " + targetSampleRate + "Hz ch=" + targetChannels);
 
                 extractor.selectTrack(audioTrack);
                 decoder = MediaCodec.createDecoderByType(mime);
@@ -544,7 +604,11 @@ public class AudioInjector {
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             sourceChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                         }
-                        logInfo("output format changed: " + sourceSampleRate + "Hz ch=" + sourceChannels);
+                        if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
+                            sourcePcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING);
+                        }
+                        logInfo("output format changed: " + sourceSampleRate + "Hz ch="
+                                + sourceChannels + " enc=" + sourcePcmEncoding);
                     } else if (outId >= 0) {
                         if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputEOS = true;
@@ -560,7 +624,7 @@ public class AudioInjector {
                             outBuf.position(oldPos);
                             outBuf.limit(oldLim);
 
-                            byte[] resampled = resampleToPcm16(pcm, sourceSampleRate,
+                            byte[] resampled = resampleToPcm16(pcm, sourcePcmEncoding, sourceSampleRate,
                                     sourceChannels, targetSampleRate, targetChannels);
                             if (resampled.length > 0) {
                                 int chunkBytes = Math.max(320, (targetSampleRate / 100) * 2 * targetChannels);
@@ -592,11 +656,19 @@ public class AudioInjector {
         }
     }
 
-    private static byte[] resampleToPcm16(byte[] pcm, int srcRate, int srcCh, int dstRate, int dstCh) {
+    private static byte[] resampleToPcm16(byte[] pcm, int pcmEnc, int srcRate, int srcCh, int dstRate, int dstCh) {
         srcCh = Math.max(1, srcCh);
         dstCh = Math.max(1, dstCh);
-        int srcFrames = pcm.length / 2 / srcCh;
+        short[] interleaved = decodeRawToShorts(pcm, pcmEnc);
+        int srcFrames = interleaved.length / srcCh;
         if (srcFrames <= 0) return new byte[0];
+
+        int rawPeak = 0;
+        for (int i = 0; i < interleaved.length; i++) {
+            int a = Math.abs((int) interleaved[i]);
+            if (a > rawPeak) rawPeak = a;
+        }
+        updateRawDecPeak(rawPeak);
 
         boolean preserveChannels = (srcCh == dstCh);
         int workCh = preserveChannels ? srcCh : 1;
@@ -605,29 +677,50 @@ public class AudioInjector {
         if (preserveChannels) {
             for (int i = 0; i < srcFrames; i++) {
                 for (int ch = 0; ch < srcCh; ch++) {
-                    int idx = (i * srcCh + ch) * 2;
-                    int lo = pcm[idx] & 0xFF;
-                    int hi = pcm[idx + 1];
-                    srcSamples[ch][i] = (short) ((hi << 8) | lo);
+                    srcSamples[ch][i] = interleaved[i * srcCh + ch];
+                }
+            }
+        } else if (srcCh == 2) {
+            // Guard against inverted-phase stereo where (L + R)/2 cancels to 0
+            int peakL = 0, peakR = 0, peakMix = 0;
+            for (int i = 0; i < srcFrames; i++) {
+                int l = interleaved[i * 2];
+                int r = interleaved[i * 2 + 1];
+                int m = (l + r) / 2;
+                int al = Math.abs(l), ar = Math.abs(r), am = Math.abs(m);
+                if (al > peakL) peakL = al;
+                if (ar > peakR) peakR = ar;
+                if (am > peakMix) peakMix = am;
+                srcSamples[0][i] = (short) m;
+            }
+            int maxSingle = Math.max(peakL, peakR);
+            if (maxSingle > 200 && peakMix * 2 < maxSingle) {
+                int useCh = (peakL >= peakR) ? 0 : 1;
+                for (int i = 0; i < srcFrames; i++) {
+                    srcSamples[0][i] = interleaved[i * 2 + useCh];
                 }
             }
         } else {
             for (int i = 0; i < srcFrames; i++) {
                 int sum = 0;
                 for (int ch = 0; ch < srcCh; ch++) {
-                    int idx = (i * srcCh + ch) * 2;
-                    int lo = pcm[idx] & 0xFF;
-                    int hi = pcm[idx + 1];
-                    sum += (short) ((hi << 8) | lo);
+                    sum += interleaved[i * srcCh + ch];
                 }
                 srcSamples[0][i] = (short) (sum / srcCh);
             }
+        }
+
+        // Gentle boost only if audio is non-silent (>100) yet quiet (<5000) so RTC VAD does not drop it
+        double gain = 1.0;
+        if (rawPeak > 100 && rawPeak < 5000) {
+            gain = Math.min(3.0, 9000.0 / rawPeak);
         }
 
         double step = (double) srcRate / (double) dstRate;
         int dstFrames = (srcRate == dstRate) ? srcFrames : (int) (srcFrames / step);
         if (dstFrames <= 0) return new byte[0];
 
+        boolean downsample = (srcRate > dstRate * 1.5);
         byte[] out = new byte[dstFrames * 2 * dstCh];
         for (int i = 0; i < dstFrames; i++) {
             double pos = i * step;
@@ -637,14 +730,20 @@ public class AudioInjector {
 
             for (int ch = 0; ch < dstCh; ch++) {
                 int sCh = preserveChannels ? ch : 0;
-                int v;
+                double val;
                 if (srcRate == dstRate) {
-                    v = srcSamples[sCh][i];
+                    val = srcSamples[sCh][i];
+                } else if (downsample) {
+                    // 3-tap low-pass around pos to prevent aliasing when downsampling 44.1k/48k -> 16k
+                    int pm = Math.max(0, p0 - 1);
+                    double center = srcSamples[sCh][p0] * (1.0 - frac) + srcSamples[sCh][p1] * frac;
+                    val = 0.25 * srcSamples[sCh][pm] + 0.5 * center + 0.25 * srcSamples[sCh][p1];
                 } else {
-                    v = (int) (srcSamples[sCh][p0] * (1.0 - frac) + srcSamples[sCh][p1] * frac);
-                    if (v > 32767) v = 32767;
-                    if (v < -32768) v = -32768;
+                    val = srcSamples[sCh][p0] * (1.0 - frac) + srcSamples[sCh][p1] * frac;
                 }
+                int v = (int) (val * gain);
+                if (v > 32767) v = 32767;
+                if (v < -32768) v = -32768;
                 int outIdx = (i * dstCh + ch) * 2;
                 out[outIdx] = (byte) (v & 0xFF);
                 out[outIdx + 1] = (byte) ((v >> 8) & 0xFF);
