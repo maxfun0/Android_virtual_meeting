@@ -1,6 +1,8 @@
 #include <jni.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <string.h>
 #include <atomic>
 #include <deque>
@@ -12,9 +14,9 @@
 #include <SLES/OpenSLES_Android.h>
 #include "shadowhook.h"
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "VCAM_NATIVE", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VCAM_NATIVE", __VA_ARGS__)
 
-// ==================== Common JNI PCM Pull ====================
+// ==================== Common JNI PCM Pull & Logging ====================
 
 struct AudioStreamCfg {
     int32_t sample_rate = 16000;
@@ -26,6 +28,7 @@ static JavaVM *g_jvm = nullptr;
 static std::mutex g_jni_mtx;
 static jclass g_injector_cls = nullptr;
 static jmethodID g_pull_mid = nullptr;
+static jmethodID g_log_mid = nullptr;
 static pthread_key_t g_tls_key;
 static std::atomic<bool> g_hooks_installed{false};
 
@@ -56,7 +59,33 @@ static JNIEnv *get_jni_env() {
     return env;
 }
 
-static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioStreamCfg &cfg) {
+static void log_both(const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    LOGE("%s", msg);
+
+    jclass cls = nullptr;
+    jmethodID log_mid = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_jni_mtx);
+        cls = g_injector_cls;
+        log_mid = g_log_mid;
+    }
+    if (!cls || !log_mid) return;
+    JNIEnv *env = get_jni_env();
+    if (!env) return;
+    jstring jmsg = env->NewStringUTF(msg);
+    if (jmsg) {
+        env->CallStaticVoidMethod(cls, log_mid, jmsg);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(jmsg);
+    }
+}
+
+static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioStreamCfg &cfg, int32_t source) {
     jclass cls = nullptr;
     jmethodID mid = nullptr;
     {
@@ -89,7 +118,7 @@ static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioSt
 
     jboolean ok = env->CallStaticBooleanMethod(
         cls, mid, cache->buf, total_bytes,
-        cfg.sample_rate, cfg.channel_count, cfg.format
+        cfg.sample_rate, cfg.channel_count, cfg.format, source
     );
     if (env->ExceptionCheck()) {
         env->ExceptionClear();
@@ -163,7 +192,7 @@ static aaudio_data_callback_result_t proxy_aaudio_data_callback(
         }
     }
     if (inject) {
-        fill_virtual_pcm(audioData, numFrames, state.cfg);
+        fill_virtual_pcm(audioData, numFrames, state.cfg, 1);
     }
     if (state.orig_cb) {
         return state.orig_cb(stream, state.orig_user_data, audioData, numFrames);
@@ -210,8 +239,8 @@ static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStrea
                 }
                 g_aaudio_streams[*stream] = state;
             }
-            LOGI("AAudio INPUT stream opened: rate=%d ch=%d fmt=%d cb=%p",
-                 state.cfg.sample_rate, state.cfg.channel_count, state.cfg.format, state.orig_cb);
+            log_both("AAudio INPUT stream opened: rate=%d ch=%d fmt=%d cb=%p",
+                     state.cfg.sample_rate, state.cfg.channel_count, state.cfg.format, state.orig_cb);
         }
         std::lock_guard<std::mutex> lock(g_aaudio_mtx);
         g_aaudio_builders.erase(builder);
@@ -235,7 +264,7 @@ static aaudio_result_t hook_read(AAudioStream *stream, void *buffer, int32_t num
             }
         }
         if (found) {
-            fill_virtual_pcm(buffer, framesRead, cfg);
+            fill_virtual_pcm(buffer, framesRead, cfg, 1);
         }
     }
     return framesRead;
@@ -332,7 +361,7 @@ static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller,
         int bytes_per_frame = cfg.channel_count * ((cfg.format == 2) ? 4 : 2);
         if (bytes_per_frame > 0) {
             int32_t frames = static_cast<int32_t>(buf.size / bytes_per_frame);
-            fill_virtual_pcm(buf.ptr, frames, cfg);
+            fill_virtual_pcm(buf.ptr, frames, cfg, 2);
         }
     }
     if (orig_cb) {
@@ -422,8 +451,8 @@ static SLresult hook_sles_CreateAudioRecorder(
             std::lock_guard<std::mutex> lock(g_sles_mtx);
             g_sles_recorders[*pRecorder] = cfg;
         }
-        LOGI("OpenSL ES AudioRecorder created: rate=%d ch=%d fmt=%d",
-             cfg.sample_rate, cfg.channel_count, cfg.format);
+        log_both("OpenSL ES AudioRecorder created: rate=%d ch=%d fmt=%d",
+                 cfg.sample_rate, cfg.channel_count, cfg.format);
     }
     return res;
 }
@@ -459,7 +488,7 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                 (void *)(*eng)->CreateAudioRecorder,
                 (void *)hook_sles_CreateAudioRecorder,
                 (void **)&orig_sles_CreateAudioRecorder);
-            LOGI("OpenSL ES CreateAudioRecorder hooked");
+            log_both("OpenSL ES CreateAudioRecorder hooked");
         }
     } else if (is_same_iid(iid, g_iid_android_sbq) || is_same_iid(iid, g_iid_bq)) {
         AudioStreamCfg cfg;
@@ -497,7 +526,7 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                             (void *)hook_sles_RegisterCallback,
                             (void **)&orig_sles_RegisterCallback);
                     }
-                    LOGI("OpenSL ES BufferQueue hooks installed");
+                    log_both("OpenSL ES BufferQueue hooks installed");
                 }
             }
         }
@@ -530,34 +559,97 @@ static SLresult hook_slCreateEngine(
                     (void *)hook_sles_Destroy,
                     (void **)&orig_sles_Destroy);
             }
-            LOGI("OpenSL ES Object hooks installed");
+            log_both("OpenSL ES Object hooks installed");
         }
     }
     return res;
 }
 
+// ==================== 3. Native libaudioclient.so AudioRecord::read ====================
+
+typedef uint32_t (*pfn_ar_getSampleRate)(const void *);
+typedef uint32_t (*pfn_ar_channelCount)(const void *);
+static pfn_ar_getSampleRate fn_ar_getSampleRate = nullptr;
+static pfn_ar_channelCount fn_ar_channelCount = nullptr;
+static std::atomic<bool> g_logged_ac_hit{false};
+
+static ssize_t (*orig_audioclient_read)(void *, void *, size_t, bool) = nullptr;
+static ssize_t hook_audioclient_read(void *self, void *buffer, size_t userSize, bool blocking) {
+    SHADOWHOOK_STACK_SCOPE();
+    ssize_t ret = orig_audioclient_read(self, buffer, userSize, blocking);
+    if (ret > 0 && buffer) {
+        // Avoid double-filling if AAudio or OpenSL ES already owns an active input stream
+        bool has_highlevel = false;
+        {
+            std::lock_guard<std::mutex> l1(g_aaudio_mtx);
+            has_highlevel = !g_aaudio_streams.empty();
+        }
+        if (!has_highlevel) {
+            std::lock_guard<std::mutex> l2(g_sles_mtx);
+            has_highlevel = !g_sles_queues.empty();
+        }
+        if (!has_highlevel) {
+            AudioStreamCfg cfg;
+            cfg.sample_rate = 48000;
+            cfg.channel_count = 1;
+            cfg.format = 1;
+            if (self && fn_ar_getSampleRate) {
+                uint32_t sr = fn_ar_getSampleRate(self);
+                if (sr >= 8000 && sr <= 192000) cfg.sample_rate = static_cast<int32_t>(sr);
+            }
+            if (self && fn_ar_channelCount) {
+                uint32_t ch = fn_ar_channelCount(self);
+                if (ch >= 1 && ch <= 8) cfg.channel_count = static_cast<int32_t>(ch);
+            }
+            if (!g_logged_ac_hit.exchange(true)) {
+                log_both("libaudioclient AudioRecord::read hit: rate=%d ch=%d bytes=%zd",
+                         cfg.sample_rate, cfg.channel_count, ret);
+            }
+            int bytes_per_frame = cfg.channel_count * 2;
+            int32_t frames = static_cast<int32_t>(ret / bytes_per_frame);
+            if (frames > 0) {
+                fill_virtual_pcm(buffer, frames, cfg, 3);
+            }
+        }
+    }
+    return ret;
+}
+
 // ==================== Hook Install & JNI Lifecycle ====================
+
+static const char *hook_sym_logged(const char *lib, const char *sym, void *proxy, void **orig) {
+    void *stub = shadowhook_hook_sym_name(lib, sym, proxy, orig);
+    return stub != nullptr ? "OK" : shadowhook_to_errmsg(shadowhook_get_errno());
+}
 
 static void install_native_hooks_once() {
     if (g_hooks_installed.exchange(true)) return;
     resolve_aaudio_getters();
-    shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
 
-    // AAudio hooks
-    shadowhook_hook_sym_name("libaaudio.so", "AAudioStreamBuilder_setDataCallback",
-                             (void *)hook_setDataCallback, (void **)&orig_setDataCallback);
-    shadowhook_hook_sym_name("libaaudio.so", "AAudioStreamBuilder_openStream",
-                             (void *)hook_openStream, (void **)&orig_openStream);
-    shadowhook_hook_sym_name("libaaudio.so", "AAudioStream_read",
-                             (void *)hook_read, (void **)&orig_read);
-    shadowhook_hook_sym_name("libaaudio.so", "AAudioStream_close",
-                             (void *)hook_close, (void **)&orig_close);
+    int init_rc = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
 
-    // OpenSL ES hook (pending-safe if libOpenSLES.so loads lazily)
-    shadowhook_hook_sym_name("libOpenSLES.so", "slCreateEngine",
-                             (void *)hook_slCreateEngine, (void **)&orig_slCreateEngine);
+    // Resolve optional libaudioclient getters
+    void *ac = dlopen("libaudioclient.so", RTLD_NOW);
+    if (ac) {
+        fn_ar_getSampleRate = (pfn_ar_getSampleRate)dlsym(ac, "_ZNK7android11AudioRecord13getSampleRateEv");
+        fn_ar_channelCount = (pfn_ar_channelCount)dlsym(ac, "_ZNK7android11AudioRecord12channelCountEv");
+    }
 
-    LOGI("ShadowHook AAudio + OpenSL ES hooks installed");
+    const char *r_cb   = hook_sym_logged("libaaudio.so", "AAudioStreamBuilder_setDataCallback",
+                                         (void *)hook_setDataCallback, (void **)&orig_setDataCallback);
+    const char *r_open = hook_sym_logged("libaaudio.so", "AAudioStreamBuilder_openStream",
+                                         (void *)hook_openStream, (void **)&orig_openStream);
+    const char *r_read = hook_sym_logged("libaaudio.so", "AAudioStream_read",
+                                         (void *)hook_read, (void **)&orig_read);
+    const char *r_cls  = hook_sym_logged("libaaudio.so", "AAudioStream_close",
+                                         (void *)hook_close, (void **)&orig_close);
+    const char *r_sles = hook_sym_logged("libOpenSLES.so", "slCreateEngine",
+                                         (void *)hook_slCreateEngine, (void **)&orig_slCreateEngine);
+    const char *r_ac   = hook_sym_logged("libaudioclient.so", "_ZN7android11AudioRecord4readEPvmb",
+                                         (void *)hook_audioclient_read, (void **)&orig_audioclient_read);
+
+    log_both("shadowhook init=%d | aaudio(cb=%s open=%s read=%s close=%s) | sles=%s | audioclient=%s",
+             init_rc, r_cb, r_open, r_read, r_cls, r_sles, r_ac);
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -566,7 +658,9 @@ Java_com_example_vcam_AudioInjector_nativeInit(JNIEnv *env, jclass clazz) {
         std::lock_guard<std::mutex> lock(g_jni_mtx);
         if (!g_injector_cls && clazz) {
             g_injector_cls = (jclass)env->NewGlobalRef(clazz);
-            g_pull_mid = env->GetStaticMethodID(g_injector_cls, "pullPcmForNative", "([BIIII)Z");
+            g_pull_mid = env->GetStaticMethodID(g_injector_cls, "pullPcmForNative", "([BIIIII)Z");
+            g_log_mid = env->GetStaticMethodID(g_injector_cls, "logFromNative", "(Ljava/lang/String;)V");
+            if (env->ExceptionCheck()) env->ExceptionClear();
         }
     }
     install_native_hooks_once();
@@ -583,11 +677,12 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {
     if (cls) {
         std::lock_guard<std::mutex> lock(g_jni_mtx);
         g_injector_cls = (jclass)env->NewGlobalRef(cls);
-        g_pull_mid = env->GetStaticMethodID(g_injector_cls, "pullPcmForNative", "([BIIII)Z");
+        g_pull_mid = env->GetStaticMethodID(g_injector_cls, "pullPcmForNative", "([BIIIII)Z");
+        g_log_mid = env->GetStaticMethodID(g_injector_cls, "logFromNative", "(Ljava/lang/String;)V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
     } else if (env->ExceptionCheck()) {
         env->ExceptionClear();
     }
 
-    install_native_hooks_once();
     return JNI_VERSION_1_6;
 }

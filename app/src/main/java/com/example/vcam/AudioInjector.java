@@ -21,24 +21,23 @@ import java.util.concurrent.atomic.AtomicInteger;
 import de.robv.android.xposed.XposedBridge;
 
 /**
- * Mic injection for android_virtual_cam (Native AAudio + OpenSL ES + Java AudioRecord).
- *
- * Control file:
- *   mic-audio.jpg (via OutProvider or /DCIM/Camera1/ or app-private Camera1/)
- *   - exists -> inject virtual.mp4 audio into mic
- *   - absent -> real mic passthrough
+ * Mic injection for android_virtual_cam
+ * (Native AAudio + OpenSL ES + libaudioclient AudioRecord::read + Java AudioRecord).
  */
 public class AudioInjector {
 
     private static final String TAG = "VCAM_MIC";
 
-    // Decoded PCM queue: 16-bit signed PCM, interleaved targetChannels, targetSampleRate, little-endian.
     private static final LinkedBlockingQueue<byte[]> pcmQueue =
             new LinkedBlockingQueue<>(64);
 
     private static final AtomicBoolean nativeLoaded = new AtomicBoolean(false);
     private static final AtomicInteger resetSeq = new AtomicInteger(0);
     private static final Object fillLock = new Object();
+
+    // Tracks nested Java AudioRecord.read() calls so 3-arg->4-arg delegation
+    // and Java->libaudioclient never double-consume PCM.
+    private static final ThreadLocal<Integer> javaReadDepth = new ThreadLocal<>();
 
     private static volatile Context appContext = null;
     private static volatile Thread decodeThread = null;
@@ -56,6 +55,7 @@ public class AudioInjector {
     private static int seenResetSeq = 0;
 
     private static volatile boolean loggedFirstRead = false;
+    private static volatile boolean loggedSkipOnce = false;
     private static volatile long lastEnabledCheck = 0;
     private static volatile boolean lastEnabled = false;
     private static volatile long lastVideoCheck = 0;
@@ -63,28 +63,128 @@ public class AudioInjector {
 
     public static native void nativeInit();
 
-    public static void loadNativeOnce() {
-        if (!nativeLoaded.compareAndSet(false, true)) return;
+    public static void logInfo(String msg) {
+        Log.e(TAG, msg);
         try {
-            System.loadLibrary("shadowhook");
+            XposedBridge.log("[VCAM][mic] " + msg);
         } catch (Throwable ignored) {
         }
+    }
+
+    public static void logFromNative(String msg) {
+        Log.e("VCAM_NATIVE", msg);
         try {
-            System.loadLibrary("vcam_audio");
-            nativeInit();
-            Log.i(TAG, "libvcam_audio.so loaded & initialized");
-        } catch (Throwable t) {
-            Log.w(TAG, "load native audio hook failed: " + t);
-            try {
-                XposedBridge.log("[VCAM][mic] load native failed: " + t);
-            } catch (Throwable ignored) {
+            XposedBridge.log("[VCAM][native] " + msg);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public static int enterJavaRead() {
+        Integer cur = javaReadDepth.get();
+        int next = (cur == null ? 0 : cur) + 1;
+        javaReadDepth.set(next);
+        return next;
+    }
+
+    public static int exitJavaRead() {
+        Integer cur = javaReadDepth.get();
+        int next = Math.max(0, (cur == null ? 0 : cur) - 1);
+        javaReadDepth.set(next);
+        return next;
+    }
+
+    public static boolean isInJavaRead() {
+        Integer cur = javaReadDepth.get();
+        return cur != null && cur > 0;
+    }
+
+    private static boolean tryLoadAbsPair(String dirOrZipPrefix, StringBuilder errs) {
+        String p1 = dirOrZipPrefix + "libshadowhook.so";
+        String p2 = dirOrZipPrefix + "libvcam_audio.so";
+        try {
+            if (!dirOrZipPrefix.contains("!/")) {
+                File f2 = new File(p2);
+                if (!f2.exists()) {
+                    errs.append(" [missing ").append(p2).append("]");
+                    return false;
+                }
+                File f1 = new File(p1);
+                if (f1.exists()) {
+                    System.load(p1);
+                }
+            } else {
+                try {
+                    System.load(p1);
+                } catch (Throwable t1) {
+                    errs.append(" [zip sh: ").append(t1.getMessage()).append("]");
+                }
             }
+            System.load(p2);
+            logInfo("loaded native via " + p2);
+            return true;
+        } catch (Throwable t) {
+            errs.append(" [").append(p2).append(": ").append(t).append("]");
+            return false;
+        }
+    }
+
+    public static void loadNativeOnce(String modulePath, String pkgName) {
+        if (!nativeLoaded.compareAndSet(false, true)) return;
+        String proc = pkgName;
+        try {
+            String pn = android.app.Application.getProcessName();
+            if (pn != null && !pn.isEmpty()) proc = pn;
+        } catch (Throwable ignored) {
+        }
+        logInfo("loadNativeOnce proc=" + proc + " modulePath=" + modulePath);
+
+        boolean loaded = false;
+        StringBuilder errs = new StringBuilder();
+
+        if (modulePath != null && !modulePath.isEmpty()) {
+            File apk = new File(modulePath);
+            File parent = apk.getParentFile();
+            if (parent != null) {
+                if (!loaded) loaded = tryLoadAbsPair(new File(parent, "lib/arm64/").getAbsolutePath() + "/", errs);
+                if (!loaded) loaded = tryLoadAbsPair(new File(parent, "lib/arm64-v8a/").getAbsolutePath() + "/", errs);
+            }
+            if (!loaded) {
+                loaded = tryLoadAbsPair(modulePath + "!/lib/arm64-v8a/", errs);
+            }
+        }
+
+        if (!loaded) {
+            try {
+                try { System.loadLibrary("shadowhook"); } catch (Throwable ignored) {}
+                System.loadLibrary("vcam_audio");
+                logInfo("loaded native via System.loadLibrary");
+                loaded = true;
+            } catch (Throwable t) {
+                errs.append(" [loadLibrary: ").append(t).append("]");
+            }
+        }
+
+        if (loaded) {
+            try {
+                nativeInit();
+                logInfo("nativeInit() completed in proc=" + proc);
+            } catch (Throwable t) {
+                logInfo("nativeInit() failed: " + t);
+            }
+        } else {
+            logInfo("ALL native load attempts failed:" + errs);
         }
     }
 
     public static void initContext(Context ctx) {
         if (ctx != null) {
             appContext = ctx.getApplicationContext();
+            // Reset caches now that ContentProvider access is available
+            lastEnabledCheck = 0;
+            lastVideoCheck = 0;
+            loggedSkipOnce = false;
+            logInfo("initContext ok, micEnabled=" + isMicInjectEnabled()
+                    + " hasVideo=" + hasVideoWithAudio());
         }
     }
 
@@ -195,7 +295,7 @@ public class AudioInjector {
         resetSeq.incrementAndGet();
         decodeThread = new Thread(AudioInjector::decodeLoop, "vcam-mic-decode");
         decodeThread.start();
-        Log.i(TAG, "started, target=" + targetRate + "Hz ch=" + targetCh);
+        logInfo("decoder started, target=" + targetRate + "Hz ch=" + targetCh);
     }
 
     public static synchronized void stopLocked() {
@@ -208,16 +308,27 @@ public class AudioInjector {
         resetSeq.incrementAndGet();
     }
 
-    // ---- JNI entry point for Native AAudio / OpenSL ES hooks ----
+    // ---- JNI entry point for Native AAudio / OpenSL ES / libaudioclient hooks ----
 
     /**
      * Pull virtual PCM into native byte array.
-     * Uses non-blocking queue poll so real-time audio callback threads never stall.
-     *
      * @param format 1 = PCM_I16, 2 = PCM_FLOAT
+     * @param source 1 = AAudio, 2 = OpenSL ES, 3 = libaudioclient
      */
-    public static boolean pullPcmForNative(byte[] out, int lenBytes, int sampleRate, int channels, int format) {
-        if (!isMicInjectEnabled() || !hasVideoWithAudio() || lenBytes <= 0 || out == null || out.length < lenBytes) {
+    public static boolean pullPcmForNative(byte[] out, int lenBytes, int sampleRate, int channels, int format, int source) {
+        // If libaudioclient::read was invoked by Java AudioRecord.read, let the Java hook handle it once.
+        if (source == 3 && isInJavaRead()) {
+            return false;
+        }
+        boolean enabled = isMicInjectEnabled();
+        boolean hasVid = hasVideoWithAudio();
+        if (!enabled || !hasVid || lenBytes <= 0 || out == null || out.length < lenBytes) {
+            if (!loggedSkipOnce) {
+                loggedSkipOnce = true;
+                logInfo("pullPcm skipped: src=" + source + " enabled=" + enabled
+                        + " hasVideo=" + hasVid + " ctxNull=" + (appContext == null)
+                        + " baseDir=" + baseDir());
+            }
             return false;
         }
         try {
@@ -242,10 +353,11 @@ public class AudioInjector {
                     out[i] = 0;
                 }
             }
-            logFirstRead("native", sampleRate, channels, lenBytes);
+            String srcName = source == 1 ? "AAudio" : (source == 2 ? "OpenSLES" : "AudioClient");
+            logFirstRead(srcName, sampleRate, channels, lenBytes);
             return true;
         } catch (Throwable t) {
-            Log.w(TAG, "pullPcmForNative error: " + t);
+            logInfo("pullPcmForNative error: " + t);
             return false;
         }
     }
@@ -289,7 +401,6 @@ public class AudioInjector {
                     chunk = pcmQueue.poll();
                 }
                 if (chunk == null) {
-                    // Decoder warming up or no audio track: pad remaining bytes with silence
                     for (int i = filled; i < len; i++) {
                         out[offset + i] = 0;
                     }
@@ -375,7 +486,7 @@ public class AudioInjector {
                     }
                 }
                 if (audioTrack < 0 || format == null) {
-                    Log.w(TAG, "no audio track in virtual.mp4, filling silence");
+                    logInfo("no audio track in virtual.mp4, filling silence");
                     Thread.sleep(1000);
                     continue;
                 }
@@ -384,7 +495,7 @@ public class AudioInjector {
                 sourceChannels = format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)
                         ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
                 String mime = format.getString(MediaFormat.KEY_MIME);
-                Log.i(TAG, "audio track: " + mime + " " + sourceSampleRate
+                logInfo("audio track: " + mime + " " + sourceSampleRate
                         + "Hz ch=" + sourceChannels + " -> " + targetSampleRate + "Hz ch=" + targetChannels);
 
                 extractor.selectTrack(audioTrack);
@@ -433,7 +544,7 @@ public class AudioInjector {
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             sourceChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                         }
-                        Log.i(TAG, "output format changed: " + sourceSampleRate + "Hz ch=" + sourceChannels);
+                        logInfo("output format changed: " + sourceSampleRate + "Hz ch=" + sourceChannels);
                     } else if (outId >= 0) {
                         if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                             outputEOS = true;
@@ -471,7 +582,7 @@ public class AudioInjector {
             } catch (InterruptedException e) {
                 break;
             } catch (Throwable t) {
-                Log.w(TAG, "decode error: " + t);
+                logInfo("decode error: " + t);
                 try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
             } finally {
                 try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
@@ -481,7 +592,6 @@ public class AudioInjector {
         }
     }
 
-    /** PCM16 interleaved -> targetChannels PCM16 at targetRate, linear interpolation. */
     private static byte[] resampleToPcm16(byte[] pcm, int srcRate, int srcCh, int dstRate, int dstCh) {
         srcCh = Math.max(1, srcCh);
         dstCh = Math.max(1, dstCh);
@@ -546,7 +656,7 @@ public class AudioInjector {
     public static void logFirstRead(String path, int sampleRate, int channels, int readBytes) {
         if (!loggedFirstRead) {
             loggedFirstRead = true;
-            Log.i(TAG, "mic injected via " + path + ", sampleRate=" + sampleRate
+            logInfo("mic injected via " + path + ", sampleRate=" + sampleRate
                     + " ch=" + channels + " firstReadBytes=" + readBytes);
         }
     }

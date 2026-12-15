@@ -45,12 +45,22 @@ import java.util.List;
 import java.util.concurrent.Executor;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
+import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
-public class HookMain implements IXposedHookLoadPackage {
+public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
+    public static volatile String modulePath = null;
+
+    @Override
+    public void initZygote(IXposedHookZygoteInit.StartupParam startupParam) {
+        if (startupParam != null) {
+            modulePath = startupParam.modulePath;
+        }
+    }
+
     public static Surface mSurface;
     public static SurfaceTexture mSurfacetexture;
     public static MediaPlayer mMediaPlayer;
@@ -131,7 +141,7 @@ public class HookMain implements IXposedHookLoadPackage {
         // Mic injection: feed virtual.mp4 audio into AudioRecord.read()
         // Enable by creating mic-audio.jpg in Camera1/ dir.
         if (!BuildConfig.APPLICATION_ID.equals(lpparam.packageName)) {
-            AudioInjector.loadNativeOnce();
+            AudioInjector.loadNativeOnce(modulePath, lpparam.packageName);
         }
         hookAudioRecord(lpparam.classLoader);
 
@@ -800,14 +810,19 @@ public class HookMain implements IXposedHookLoadPackage {
                 });
     }
 
-    // ---- Mic injection: hook AudioRecord.read() (afterHookedMethod preserves hardware pacing) ----
+    // ---- Mic injection: hook AudioRecord.read() (depth-guarded afterHookedMethod) ----
     private void hookAudioRecord(final ClassLoader cl) {
         hookSensorLandscape(cl);
         hookPreviewViewRotation(cl);
 
         XC_MethodHook byteHook = new XC_MethodHook() {
             @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                AudioInjector.enterJavaRead();
+            }
+            @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 int ret = (int) param.getResult();
                 if (ret <= 0) return;
@@ -826,7 +841,12 @@ public class HookMain implements IXposedHookLoadPackage {
 
         XC_MethodHook shortHook = new XC_MethodHook() {
             @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                AudioInjector.enterJavaRead();
+            }
+            @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 int ret = (int) param.getResult();
                 if (ret <= 0) return;
@@ -845,7 +865,12 @@ public class HookMain implements IXposedHookLoadPackage {
 
         XC_MethodHook floatHook = new XC_MethodHook() {
             @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                AudioInjector.enterJavaRead();
+            }
+            @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 int ret = (int) param.getResult();
                 if (ret <= 0) return;
@@ -864,7 +889,12 @@ public class HookMain implements IXposedHookLoadPackage {
 
         XC_MethodHook byteBufferHook = new XC_MethodHook() {
             @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                AudioInjector.enterJavaRead();
+            }
+            @Override
             protected void afterHookedMethod(MethodHookParam param) {
+                if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 int ret = (int) param.getResult();
                 if (ret <= 0) return;
@@ -1103,6 +1133,7 @@ public class HookMain implements IXposedHookLoadPackage {
             try {
                 syncOneFromModule("virtual.mp4");
                 syncOneFromModule("1000.bmp");
+                syncOneFromModule("mic-audio.jpg");
             } catch (Throwable th) {
                 
             }
