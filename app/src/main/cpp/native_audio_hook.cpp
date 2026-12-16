@@ -3,7 +3,6 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <atomic>
 #include <deque>
@@ -15,7 +14,7 @@
 #include <SLES/OpenSLES_Android.h>
 #include "shadowhook.h"
 
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "VCAM_NATIVE", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "VCAM_NATIVE", __VA_ARGS__)
 
 // ==================== Common JNI PCM Pull & Logging ====================
 
@@ -30,9 +29,6 @@ static std::mutex g_jni_mtx;
 static jclass g_injector_cls = nullptr;
 static jmethodID g_pull_mid = nullptr;
 static jmethodID g_log_mid = nullptr;
-static jmethodID g_raw_peak_mid = nullptr;
-static jmethodID g_underrun_mid = nullptr;
-static jmethodID g_pcm_enc_mid = nullptr;
 static pthread_key_t g_tls_key;
 static std::atomic<bool> g_hooks_installed{false};
 
@@ -69,7 +65,7 @@ static void log_both(const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
-    LOGE("%s", msg);
+    LOGI("%s", msg);
 
     jclass cls = nullptr;
     jmethodID log_mid = nullptr;
@@ -87,51 +83,6 @@ static void log_both(const char *fmt, ...) {
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(jmsg);
     }
-}
-
-static int32_t compute_peak_i16(const void *buf, int32_t total_bytes, int32_t format) {
-    if (!buf || total_bytes <= 0) return 0;
-    int32_t peak = 0;
-    if (format == 2) {
-        const float *f = reinterpret_cast<const float *>(buf);
-        int32_t n = total_bytes / 4;
-        for (int32_t i = 0; i < n; i++) {
-            int32_t v = static_cast<int32_t>(f[i] * 32767.0f);
-            if (v < 0) v = -v;
-            if (v > peak) peak = v;
-        }
-    } else {
-        const int16_t *s = reinterpret_cast<const int16_t *>(buf);
-        int32_t n = total_bytes / 2;
-        for (int32_t i = 0; i < n; i++) {
-            int32_t v = s[i];
-            if (v < 0) v = -v;
-            if (v > peak) peak = v;
-        }
-    }
-    return peak;
-}
-
-static void query_java_diag(int32_t *raw_peak, int32_t *underrun, int32_t *pcm_enc) {
-    *raw_peak = -1;
-    *underrun = -1;
-    *pcm_enc = -1;
-    jclass cls = nullptr;
-    jmethodID m_rp = nullptr, m_ur = nullptr, m_pe = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_jni_mtx);
-        cls = g_injector_cls;
-        m_rp = g_raw_peak_mid;
-        m_ur = g_underrun_mid;
-        m_pe = g_pcm_enc_mid;
-    }
-    if (!cls) return;
-    JNIEnv *env = get_jni_env();
-    if (!env) return;
-    if (m_rp) *raw_peak = env->CallStaticIntMethod(cls, m_rp);
-    if (m_ur) *underrun = env->CallStaticIntMethod(cls, m_ur);
-    if (m_pe) *pcm_enc = env->CallStaticIntMethod(cls, m_pe);
-    if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
 static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioStreamCfg &cfg, int32_t source) {
@@ -288,8 +239,8 @@ static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStrea
                 }
                 g_aaudio_streams[*stream] = state;
             }
-            log_both("AAudio INPUT stream opened: rate=%d ch=%d fmt=%d cb=%p",
-                     state.cfg.sample_rate, state.cfg.channel_count, state.cfg.format, state.orig_cb);
+            log_both("AAudio INPUT opened: %dHz ch=%d fmt=%d",
+                     state.cfg.sample_rate, state.cfg.channel_count, state.cfg.format);
         }
         std::lock_guard<std::mutex> lock(g_aaudio_mtx);
         g_aaudio_builders.erase(builder);
@@ -356,12 +307,6 @@ static std::atomic<bool> g_sles_obj_hooked{false};
 static std::atomic<bool> g_sles_eng_hooked{false};
 static std::atomic<bool> g_sles_bq_hooked{false};
 
-// OpenSL ES live amplitude diagnostics
-static std::atomic<int32_t> g_sles_cb_count{0};
-static std::atomic<int32_t> g_sles_diag_reports{0};
-static std::atomic<int32_t> g_sles_mic_peak{0};
-static std::atomic<int32_t> g_sles_inj_peak{0};
-
 static SLresult (*orig_sles_GetInterface)(SLObjectItf, const SLInterfaceID, void *) = nullptr;
 static void (*orig_sles_Destroy)(SLObjectItf) = nullptr;
 static SLresult (*orig_sles_CreateAudioRecorder)(
@@ -390,18 +335,12 @@ static void resolve_sles_iids() {
     if (pBq) g_iid_bq = *pBq;
 }
 
-static void update_atomic_max(std::atomic<int32_t> &target, int32_t val) {
-    int32_t cur = target.load(std::memory_order_relaxed);
-    while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
-}
-
 static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller, void * /*pContext*/) {
     SlesBuf buf;
     AudioStreamCfg cfg;
     slAndroidSimpleBufferQueueCallback orig_cb = nullptr;
     void *orig_ctx = nullptr;
     bool has_buf = false;
-    size_t q_left = 0;
 
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
@@ -414,7 +353,6 @@ static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller,
                 buf = it->second.pending.front();
                 it->second.pending.pop_front();
                 has_buf = true;
-                q_left = it->second.pending.size();
             }
         }
     }
@@ -423,24 +361,7 @@ static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller,
         int bytes_per_frame = cfg.channel_count * ((cfg.format == 2) ? 4 : 2);
         if (bytes_per_frame > 0) {
             int32_t frames = static_cast<int32_t>(buf.size / bytes_per_frame);
-            int32_t mic_p = compute_peak_i16(buf.ptr, static_cast<int32_t>(buf.size), cfg.format);
-            update_atomic_max(g_sles_mic_peak, mic_p);
-
-            bool ok = fill_virtual_pcm(buf.ptr, frames, cfg, 2);
-
-            int32_t inj_p = compute_peak_i16(buf.ptr, static_cast<int32_t>(buf.size), cfg.format);
-            update_atomic_max(g_sles_inj_peak, inj_p);
-
-            int32_t cnt = g_sles_cb_count.fetch_add(1) + 1;
-            if (cnt % 300 == 0 && g_sles_diag_reports.load() < 5) {
-                g_sles_diag_reports.fetch_add(1);
-                int32_t mp = g_sles_mic_peak.exchange(0);
-                int32_t ip = g_sles_inj_peak.exchange(0);
-                int32_t rp = -1, ur = -1, pe = -1;
-                query_java_diag(&rp, &ur, &pe);
-                log_both("OpenSLES diag: cbs=%d size=%u qLeft=%zu ok=%d micPeak=%d injPeak=%d rawDecPeak=%d pcmEnc=%d underrun=%d",
-                         cnt, buf.size, q_left, ok ? 1 : 0, mp, ip, rp, pe, ur);
-            }
+            fill_virtual_pcm(buf.ptr, frames, cfg, 2);
         }
     }
     if (orig_cb) {
@@ -509,16 +430,12 @@ static SLresult hook_sles_CreateAudioRecorder(
         self, pRecorder, pAudioSrc, pAudioSnk, numInterfaces, pInterfaceIds, pInterfaceRequired);
     if (res == SL_RESULT_SUCCESS && pRecorder && *pRecorder) {
         AudioStreamCfg cfg;
-        SLuint32 bits = 16, container = 16, endian = 2;
         if (pAudioSnk && pAudioSnk->pFormat) {
             SLuint32 fmtType = *static_cast<const SLuint32 *>(pAudioSnk->pFormat);
             if (fmtType == SL_DATAFORMAT_PCM) {
                 const auto *pcm = static_cast<const SLDataFormat_PCM *>(pAudioSnk->pFormat);
                 if (pcm->samplesPerSec > 0) cfg.sample_rate = static_cast<int32_t>(pcm->samplesPerSec / 1000);
                 if (pcm->numChannels > 0) cfg.channel_count = static_cast<int32_t>(pcm->numChannels);
-                bits = pcm->bitsPerSample;
-                container = pcm->containerSize;
-                endian = pcm->endianness;
                 cfg.format = 1;
             }
 #ifdef SL_ANDROID_DATAFORMAT_PCM_EX
@@ -526,9 +443,6 @@ static SLresult hook_sles_CreateAudioRecorder(
                 const auto *pcm = static_cast<const SLAndroidDataFormat_PCM_EX *>(pAudioSnk->pFormat);
                 if (pcm->sampleRate > 0) cfg.sample_rate = static_cast<int32_t>(pcm->sampleRate / 1000);
                 if (pcm->numChannels > 0) cfg.channel_count = static_cast<int32_t>(pcm->numChannels);
-                bits = pcm->bitsPerSample;
-                container = pcm->containerSize;
-                endian = pcm->endianness;
                 cfg.format = (pcm->representation == SL_ANDROID_PCM_REPRESENTATION_FLOAT) ? 2 : 1;
             }
 #endif
@@ -537,8 +451,8 @@ static SLresult hook_sles_CreateAudioRecorder(
             std::lock_guard<std::mutex> lock(g_sles_mtx);
             g_sles_recorders[*pRecorder] = cfg;
         }
-        log_both("OpenSL ES AudioRecorder created: rate=%d ch=%d fmt=%d bits=%u cont=%u endian=%u",
-                 cfg.sample_rate, cfg.channel_count, cfg.format, bits, container, endian);
+        log_both("OpenSL ES AudioRecorder opened: %dHz ch=%d fmt=%d",
+                 cfg.sample_rate, cfg.channel_count, cfg.format);
     }
     return res;
 }
@@ -574,7 +488,6 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                 (void *)(*eng)->CreateAudioRecorder,
                 (void *)hook_sles_CreateAudioRecorder,
                 (void **)&orig_sles_CreateAudioRecorder);
-            log_both("OpenSL ES CreateAudioRecorder hooked");
         }
     } else if (is_same_iid(iid, g_iid_android_sbq) || is_same_iid(iid, g_iid_bq)) {
         AudioStreamCfg cfg;
@@ -594,7 +507,6 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                     std::lock_guard<std::mutex> lock(g_sles_mtx);
                     auto existing = g_sles_queues.find(bq);
                     if (existing != g_sles_queues.end()) {
-                        // Preserve orig_cb, orig_ctx, and pending if GetInterface is called again
                         existing->second.owner = self;
                         existing->second.cfg = cfg;
                     } else {
@@ -619,7 +531,6 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                             (void *)hook_sles_RegisterCallback,
                             (void **)&orig_sles_RegisterCallback);
                     }
-                    log_both("OpenSL ES BufferQueue hooks installed");
                 }
             }
         }
@@ -652,7 +563,6 @@ static SLresult hook_slCreateEngine(
                     (void *)hook_sles_Destroy,
                     (void **)&orig_sles_Destroy);
             }
-            log_both("OpenSL ES Object hooks installed");
         }
     }
     return res;
@@ -664,7 +574,6 @@ typedef uint32_t (*pfn_ar_getSampleRate)(const void *);
 typedef uint32_t (*pfn_ar_channelCount)(const void *);
 static pfn_ar_getSampleRate fn_ar_getSampleRate = nullptr;
 static pfn_ar_channelCount fn_ar_channelCount = nullptr;
-static std::atomic<bool> g_logged_ac_hit{false};
 
 static ssize_t (*orig_audioclient_read)(void *, void *, size_t, bool) = nullptr;
 static ssize_t hook_audioclient_read(void *self, void *buffer, size_t userSize, bool blocking) {
@@ -692,10 +601,6 @@ static ssize_t hook_audioclient_read(void *self, void *buffer, size_t userSize, 
             if (self && fn_ar_channelCount) {
                 uint32_t ch = fn_ar_channelCount(self);
                 if (ch >= 1 && ch <= 8) cfg.channel_count = static_cast<int32_t>(ch);
-            }
-            if (!g_logged_ac_hit.exchange(true)) {
-                log_both("libaudioclient AudioRecord::read hit: rate=%d ch=%d bytes=%zd",
-                         cfg.sample_rate, cfg.channel_count, ret);
             }
             int bytes_per_frame = cfg.channel_count * 2;
             int32_t frames = static_cast<int32_t>(ret / bytes_per_frame);
@@ -750,9 +655,6 @@ static void cache_jni_methods(JNIEnv *env, jclass clazz) {
         g_injector_cls = (jclass)env->NewGlobalRef(clazz);
         g_pull_mid = env->GetStaticMethodID(g_injector_cls, "pullPcmForNative", "([BIIIII)Z");
         g_log_mid = env->GetStaticMethodID(g_injector_cls, "logFromNative", "(Ljava/lang/String;)V");
-        g_raw_peak_mid = env->GetStaticMethodID(g_injector_cls, "consumeRawDecPeak", "()I");
-        g_underrun_mid = env->GetStaticMethodID(g_injector_cls, "consumeUnderrunCount", "()I");
-        g_pcm_enc_mid = env->GetStaticMethodID(g_injector_cls, "getSourcePcmEncoding", "()I");
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
 }

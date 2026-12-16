@@ -2,9 +2,12 @@ package com.example.vcam;
 
 import android.content.ContentProvider;
 import android.content.ContentValues;
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.net.Uri;
+import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
@@ -13,25 +16,46 @@ import java.io.File;
 import java.io.FileNotFoundException;
 
 /**
- * Serves virtual.mp4, 1000.bmp, and switch flags (mic-audio.jpg / disable.jpg)
- * to hooked target apps and their sub-processes without requiring storage permissions.
+ * Serves imported media (virtual.mp4 / 1000.bmp) and live module switch states
+ * backed by SharedPreferences ("vcam_prefs") to hooked processes without using
+ * any .jpg flag files or requiring target app storage permissions.
  */
 public class OutProvider extends ContentProvider {
 
-    private File materialFile(Uri uri) {
-        String name = uri.getLastPathSegment();
-        if (name == null || (!name.equals("virtual.mp4")
-                && !name.equals("1000.bmp")
-                && !name.equals("mic-audio.jpg")
-                && !name.equals("disable.jpg"))) {
+    public static final String PREFS_NAME = "vcam_prefs";
+    public static final String KEY_DISABLED = "disabled";
+    public static final String KEY_PLAY_SOUND = "play_sound";
+    public static final String KEY_NO_TOAST = "no_toast";
+    public static final String KEY_MIC_ENABLED = "mic_enabled";
+    public static final String KEY_SENSOR_LAND = "sensor_land";
+
+    private File findMediaFile(String name) {
+        if (name == null || (!name.equals("virtual.mp4") && !name.equals("1000.bmp"))) {
             return null;
         }
         if (getContext() != null) {
             File internal = new File(getContext().getFilesDir(), "out/" + name);
-            if (internal.exists()) return internal;
+            if (internal.exists() && internal.length() > 0) return internal;
         }
-        return new File(Environment.getExternalStorageDirectory().getAbsolutePath()
+        File dcim = new File(Environment.getExternalStorageDirectory().getAbsolutePath()
                 + "/DCIM/Camera1/" + name);
+        return dcim.exists() ? dcim : null;
+    }
+
+    @Override
+    public Bundle call(String method, String arg, Bundle extras) {
+        if ("getFlags".equals(method) && getContext() != null) {
+            SharedPreferences sp = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            Bundle b = new Bundle();
+            b.putBoolean(KEY_DISABLED, sp.getBoolean(KEY_DISABLED, false));
+            b.putBoolean(KEY_PLAY_SOUND, sp.getBoolean(KEY_PLAY_SOUND, false));
+            b.putBoolean(KEY_NO_TOAST, sp.getBoolean(KEY_NO_TOAST, false));
+            b.putBoolean(KEY_MIC_ENABLED, sp.getBoolean(KEY_MIC_ENABLED, false));
+            b.putBoolean(KEY_SENSOR_LAND, sp.getBoolean(KEY_SENSOR_LAND, false));
+            b.putBoolean("has_video", findMediaFile("virtual.mp4") != null);
+            return b;
+        }
+        return super.call(method, arg, extras);
     }
 
     @Override
@@ -41,7 +65,7 @@ public class OutProvider extends ContentProvider {
 
     @Override
     public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-        File f = materialFile(uri);
+        File f = findMediaFile(uri.getLastPathSegment());
         if (f == null || !f.exists()) {
             throw new FileNotFoundException(uri.toString());
         }
@@ -51,7 +75,7 @@ public class OutProvider extends ContentProvider {
     @Override
     public Cursor query(Uri uri, String[] projection, String selection,
                         String[] selectionArgs, String sortOrder) {
-        File f = materialFile(uri);
+        File f = findMediaFile(uri.getLastPathSegment());
         MatrixCursor cursor = new MatrixCursor(
                 new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE});
         if (f != null && f.exists()) {
@@ -64,7 +88,6 @@ public class OutProvider extends ContentProvider {
     public String getType(Uri uri) {
         String name = uri.getLastPathSegment();
         if ("1000.bmp".equals(name)) return "image/bmp";
-        if ("mic-audio.jpg".equals(name) || "disable.jpg".equals(name)) return "image/jpeg";
         return "video/mp4";
     }
 

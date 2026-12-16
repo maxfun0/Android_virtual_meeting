@@ -95,6 +95,10 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
             player.setLooping(true);
             player.setDataSource(path);
             player.prepare();
+            long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+            if (syncMs > 100 && syncMs < player.getDuration()) {
+                player.seekTo((int) syncMs);
+            }
             player.start();
         } catch (Exception e) {
             cleanup(display, eglSurface, context, input);

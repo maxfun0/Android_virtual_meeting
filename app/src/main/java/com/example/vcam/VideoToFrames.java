@@ -8,46 +8,42 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
-import android.util.Log;
+import android.os.SystemClock;
 import android.view.Surface;
 
-import com.example.vcam.HookMain;
-
-import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.LinkedBlockingQueue;
 
-import de.robv.android.xposed.XposedBridge;
-
-//以下代码修改自 https://github.com/zhantong/Android-VideoToImages
+// Modified from https://github.com/zhantong/Android-VideoToImages
+// Upgraded with flush-based seamless looping and MediaSyncClock A/V lip-sync.
 public class VideoToFrames implements Runnable {
     private static final String TAG = "VideoToFrames";
-    private static final boolean VERBOSE = false;
     private static final long DEFAULT_TIMEOUT_US = 10000;
 
     private static final int COLOR_FormatI420 = 1;
     private static final int COLOR_FormatNV21 = 2;
 
-
     private final int decodeColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
 
     private LinkedBlockingQueue<byte[]> mQueue;
     private OutputImageFormat outputImageFormat;
-    private boolean stopDecode = false;
+    private volatile boolean stopDecode = false;
 
     private String videoFilePath;
     private Throwable throwable;
     private Thread childThread;
     private Surface play_surf;
     private int rotationDegrees = 0;
-    public void setRotationDegrees(int d) { rotationDegrees = d; }
+
+    public void setRotationDegrees(int d) {
+        rotationDegrees = d;
+    }
 
     private Callback callback;
 
     public interface Callback {
         void onFinishDecode();
-
         void onDecodeFrame(int index);
     }
 
@@ -59,10 +55,8 @@ public class VideoToFrames implements Runnable {
         mQueue = queue;
     }
 
-    //设置输出位置，没啥用
     public void setSaveFrames(String dir, OutputImageFormat imageFormat) throws IOException {
         outputImageFormat = imageFormat;
-
     }
 
     public void set_surfcae(Surface player_surface) {
@@ -73,11 +67,13 @@ public class VideoToFrames implements Runnable {
 
     public void stopDecode() {
         stopDecode = true;
+        if (childThread != null) {
+            childThread.interrupt();
+        }
     }
 
     public void decode(String videoFilePath) throws Throwable {
         this.videoFilePath = videoFilePath;
-        
         if (childThread == null) {
             childThread = new Thread(this, "decode");
             childThread.start();
@@ -87,6 +83,7 @@ public class VideoToFrames implements Runnable {
         }
     }
 
+    @Override
     public void run() {
         try {
             videoDecode(videoFilePath);
@@ -97,104 +94,88 @@ public class VideoToFrames implements Runnable {
 
     @SuppressLint("WrongConstant")
     public void videoDecode(String videoFilePath) throws IOException {
-        
         MediaExtractor extractor = null;
         MediaCodec decoder = null;
         try {
-            File videoFile = new File(videoFilePath);
             extractor = new MediaExtractor();
             extractor.setDataSource(videoFilePath);
             int trackIndex = selectTrack(extractor);
-            if (trackIndex < 0) {
-                
-            }
+            if (trackIndex < 0) return;
+
             extractor.selectTrack(trackIndex);
             MediaFormat mediaFormat = extractor.getTrackFormat(trackIndex);
             String mime = mediaFormat.getString(MediaFormat.KEY_MIME);
-            // Direct support for 1920x1080 HEVC etc: Tencent requests
-            // 1280x720 (see log: 渲染器 宽:1280 高:720 格式35),
-            // but the file may be 1920x1080. Ask the decoder to scale
-            // its output to the requested size, otherwise a 1080p
-            // buffer queued into a 720p ImageReader surface garbles.
-            int videoW = mediaFormat.containsKey(MediaFormat.KEY_WIDTH)
-                    ? mediaFormat.getInteger(MediaFormat.KEY_WIDTH) : 0;
-            int videoH = mediaFormat.containsKey(MediaFormat.KEY_HEIGHT)
-                    ? mediaFormat.getInteger(MediaFormat.KEY_HEIGHT) : 0;
-            int targetW = HookMain.c2_ori_width;
-            int targetH = HookMain.c2_ori_height;
-            
-            if (videoW > 0 && videoH > 0 && targetW > 0 && targetH > 0
-                    && (videoW != targetW || videoH != targetH)) {
-                // Do NOT rewrite KEY_WIDTH/HEIGHT in the decoder format:
-                // some decoders then misinterpret stride and garble worse.
-                // The known-good hakimi build decodes the file as-is;
-                // size matching must happen before decode (adapted file
-                // at target size), not by lying to MediaCodec here.
-                
-            }
+            long durationUs = mediaFormat.containsKey(MediaFormat.KEY_DURATION)
+                    ? mediaFormat.getLong(MediaFormat.KEY_DURATION) : 0L;
+
             if (rotationDegrees != 0) {
                 mediaFormat.setInteger(MediaFormat.KEY_ROTATION, rotationDegrees);
             }
             decoder = MediaCodec.createDecoderByType(mime);
-            showSupportedColorFormat(decoder.getCodecInfo().getCapabilitiesForType(mime));
             if (isColorFormatSupported(decodeColorFormat, decoder.getCodecInfo().getCapabilitiesForType(mime))) {
                 mediaFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, decodeColorFormat);
-                
-            } else {
-                
-                
             }
-            decodeFramesToImage(decoder, extractor, mediaFormat);
-            decoder.stop();
-            while (!stopDecode) {
-                extractor.seekTo(0, 0);
-                decodeFramesToImage(decoder, extractor, mediaFormat);
-                decoder.stop();
-            }
-        }catch (Exception e){
-            
-        } finally {
-            if (decoder != null) {
-                decoder.stop();
-                decoder.release();
-                decoder = null;
-            }
-            if (extractor != null) {
-                extractor.release();
-                extractor = null;
-            }
-        }
-    }
+            // Configure & start ONCE; use flush() on loop for zero-freeze seamless looping
+            decoder.configure(mediaFormat, play_surf, null, 0);
+            decoder.start();
 
-    private void showSupportedColorFormat(MediaCodecInfo.CodecCapabilities caps) {
-        System.out.print("supported color format: ");
-        for (int c : caps.colorFormats) {
-            System.out.print(c + "\t");
+            decodeLoop(decoder, extractor, durationUs);
+        } catch (Exception ignored) {
+        } finally {
+            try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
+            try { if (extractor != null) { extractor.release(); } } catch (Throwable ignored) {}
         }
-        System.out.println();
     }
 
     private boolean isColorFormatSupported(int colorFormat, MediaCodecInfo.CodecCapabilities caps) {
         for (int c : caps.colorFormats) {
-            if (c == colorFormat) {
-                return true;
-            }
+            if (c == colorFormat) return true;
         }
         return false;
     }
 
-    private void decodeFramesToImage(MediaCodec decoder, MediaExtractor extractor, MediaFormat mediaFormat) {
-        boolean is_first = false;
-        long startWhen = 0;
+    private void decodeLoop(MediaCodec decoder, MediaExtractor extractor, long durationUs) {
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-        decoder.configure(mediaFormat, play_surf, null, 0);
         boolean sawInputEOS = false;
         boolean sawOutputEOS = false;
-        decoder.start();
-        final int width = mediaFormat.getInteger(MediaFormat.KEY_WIDTH);
-        final int height = mediaFormat.getInteger(MediaFormat.KEY_HEIGHT);
+
+        boolean hasBaseTime = false;
+        long baseTimeNs = 0;
+        long basePtsUs = 0;
+        long lastRenderedPtsUs = 0;
+        boolean wasAudioMaster = false;
+        int myAudioEpoch = MediaSyncClock.getAudioEpoch();
+        long catchUpTargetUs = -1L;
         int outputFrameCount = 0;
-        while (!sawOutputEOS && !stopDecode) {
+
+        // If audio injection is already playing mid-video when camera starts, snap directly to audio PTS
+        if (MediaSyncClock.isAudioActive()) {
+            long audioPts = MediaSyncClock.getAudioMasterPtsUs();
+            if (audioPts > 200_000L) {
+                extractor.seekTo(audioPts, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                catchUpTargetUs = audioPts;
+                wasAudioMaster = true;
+                myAudioEpoch = MediaSyncClock.getAudioEpoch();
+            }
+        }
+
+        while (!stopDecode) {
+            // Check if audio master wrapped to a new loop epoch while video still had trailing frames
+            boolean audioMasterNow = MediaSyncClock.isAudioActive();
+            if (audioMasterNow) {
+                int curEpoch = MediaSyncClock.getAudioEpoch();
+                if (wasAudioMaster && curEpoch != myAudioEpoch) {
+                    long targetUs = Math.max(0L, MediaSyncClock.getAudioMasterPtsUs());
+                    extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                    decoder.flush();
+                    sawInputEOS = false;
+                    sawOutputEOS = false;
+                    hasBaseTime = false;
+                    myAudioEpoch = curEpoch;
+                    catchUpTargetUs = targetUs > 150_000L ? targetUs : -1L;
+                }
+            }
+
             if (!sawInputEOS) {
                 int inputBufferId = decoder.dequeueInputBuffer(DEFAULT_TIMEOUT_US);
                 if (inputBufferId >= 0) {
@@ -204,12 +185,13 @@ public class VideoToFrames implements Runnable {
                         decoder.queueInputBuffer(inputBufferId, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         sawInputEOS = true;
                     } else {
-                        long presentationTimeUs = extractor.getSampleTime();
-                        decoder.queueInputBuffer(inputBufferId, 0, sampleSize, presentationTimeUs, 0);
+                        long ptsUs = extractor.getSampleTime();
+                        decoder.queueInputBuffer(inputBufferId, 0, sampleSize, ptsUs, 0);
                         extractor.advance();
                     }
                 }
             }
+
             int outputBufferId = decoder.dequeueOutputBuffer(info, DEFAULT_TIMEOUT_US);
             if (outputBufferId >= 0) {
                 if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -217,46 +199,110 @@ public class VideoToFrames implements Runnable {
                 }
                 boolean doRender = (info.size != 0);
                 if (doRender) {
+                    long framePtsUs = Math.max(0L, info.presentationTimeUs);
+
+                    // Fast-forward silently until reaching catch-up target
+                    if (catchUpTargetUs > 0 && framePtsUs + 20_000L < catchUpTargetUs) {
+                        decoder.releaseOutputBuffer(outputBufferId, false);
+                        continue;
+                    }
+                    catchUpTargetUs = -1L;
+
                     outputFrameCount++;
                     if (callback != null) {
                         callback.onDecodeFrame(outputFrameCount);
                     }
-                    if (!is_first) {
-                        startWhen = System.currentTimeMillis();
-                        is_first = true;
-                    }
+
                     if (play_surf == null) {
                         Image image = decoder.getOutputImage(outputBufferId);
-                        ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-                        byte[] arr = new byte[buffer.remaining()];
-                        buffer.get(arr);
-                        if (mQueue != null) {
-                            try {
-                                mQueue.put(arr);
-                            } catch (InterruptedException e) {
-                                
+                        if (image != null) {
+                            ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+                            byte[] arr = new byte[buffer.remaining()];
+                            buffer.get(arr);
+                            if (mQueue != null) {
+                                try { mQueue.put(arr); } catch (InterruptedException ignored) {}
+                            }
+                            if (outputImageFormat != null) {
+                                HookMain.data_buffer = getDataFromImage(image, COLOR_FormatNV21);
+                            }
+                            image.close();
+                        }
+                    }
+
+                    boolean dropLateFrame = false;
+                    audioMasterNow = MediaSyncClock.isAudioActive();
+                    if (audioMasterNow) {
+                        if (!wasAudioMaster) {
+                            wasAudioMaster = true;
+                            myAudioEpoch = MediaSyncClock.getAudioEpoch();
+                        }
+                        // Pace video tightly to audio master clock
+                        while (!stopDecode) {
+                            long masterUs = MediaSyncClock.getAudioMasterPtsUs();
+                            if (masterUs < 0 || MediaSyncClock.getAudioEpoch() != myAudioEpoch) {
+                                break;
+                            }
+                            long diffUs = framePtsUs - masterUs;
+                            if (diffUs > 4_000L) {
+                                // Video ahead of audio: sleep in short responsive slices
+                                long sleepMs = Math.min(diffUs / 1000L, 25L);
+                                if (sleepMs > 0) {
+                                    try { Thread.sleep(sleepMs); } catch (InterruptedException e) { break; }
+                                }
+                            } else {
+                                // Video behind audio by >120ms: drop frame to catch up immediately
+                                if (diffUs < -120_000L && play_surf != null) {
+                                    dropLateFrame = true;
+                                }
+                                break;
                             }
                         }
-                        if (outputImageFormat != null) {
-                            HookMain.data_buffer = getDataFromImage(image, COLOR_FormatNV21);
+                    } else {
+                        // Free-running monotonic video clock (mic injection OFF)
+                        long nowNs = SystemClock.elapsedRealtimeNanos();
+                        if (wasAudioMaster || !hasBaseTime) {
+                            wasAudioMaster = false;
+                            hasBaseTime = true;
+                            baseTimeNs = nowNs;
+                            basePtsUs = framePtsUs;
                         }
-                        image.close();
-                    }
-                    long sleepTime = info.presentationTimeUs / 1000 - (System.currentTimeMillis() - startWhen);
-                    if (sleepTime > 0) {
-                        try {
-                            Thread.sleep(sleepTime);
-                        } catch (InterruptedException e) {
-                            
-                            
+                        long targetNs = baseTimeNs + (framePtsUs - basePtsUs) * 1000L;
+                        long waitMs = (targetNs - nowNs) / 1_000_000L;
+                        if (waitMs > 0 && waitMs < 2000) {
+                            try { Thread.sleep(waitMs); } catch (InterruptedException ignored) {}
                         }
                     }
-                    decoder.releaseOutputBuffer(outputBufferId, true);
+
+                    decoder.releaseOutputBuffer(outputBufferId, !dropLateFrame);
+                    lastRenderedPtsUs = framePtsUs;
+                    MediaSyncClock.onVideoFrame(lastRenderedPtsUs, durationUs);
+                } else {
+                    decoder.releaseOutputBuffer(outputBufferId, false);
                 }
             }
-        }
-        if (callback != null) {
-            callback.onFinishDecode();
+
+            if (sawOutputEOS && !stopDecode) {
+                if (callback != null) {
+                    callback.onFinishDecode();
+                }
+                // If audio master is finishing trailing ms before loop wrap, wait briefly to wrap together
+                if (MediaSyncClock.isAudioActive() && MediaSyncClock.getAudioEpoch() == myAudioEpoch) {
+                    long waitStart = SystemClock.elapsedRealtime();
+                    while (!stopDecode
+                            && MediaSyncClock.isAudioActive()
+                            && MediaSyncClock.getAudioEpoch() == myAudioEpoch
+                            && (SystemClock.elapsedRealtime() - waitStart) < 400) {
+                        try { Thread.sleep(10); } catch (InterruptedException e) { break; }
+                    }
+                    myAudioEpoch = MediaSyncClock.getAudioEpoch();
+                }
+                extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                decoder.flush();
+                sawInputEOS = false;
+                sawOutputEOS = false;
+                hasBaseTime = false;
+                catchUpTargetUs = -1L;
+            }
         }
     }
 
@@ -265,10 +311,7 @@ public class VideoToFrames implements Runnable {
         for (int i = 0; i < numTracks; i++) {
             MediaFormat format = extractor.getTrackFormat(i);
             String mime = format.getString(MediaFormat.KEY_MIME);
-            if (mime.startsWith("video/")) {
-                if (VERBOSE) {
-                    
-                }
+            if (mime != null && mime.startsWith("video/")) {
                 return i;
             }
         }
@@ -288,7 +331,7 @@ public class VideoToFrames implements Runnable {
 
     private static byte[] getDataFromImage(Image image, int colorFormat) {
         if (colorFormat != COLOR_FormatI420 && colorFormat != COLOR_FormatNV21) {
-            throw new IllegalArgumentException("only support COLOR_FormatI420 " + "and COLOR_FormatNV21");
+            throw new IllegalArgumentException("only support COLOR_FormatI420 and COLOR_FormatNV21");
         }
         if (!isImageFormatSupported(image)) {
             throw new RuntimeException("can't convert Image to byte array, format " + image.getFormat());
@@ -300,7 +343,6 @@ public class VideoToFrames implements Runnable {
         Image.Plane[] planes = image.getPlanes();
         byte[] data = new byte[width * height * ImageFormat.getBitsPerPixel(format) / 8];
         byte[] rowData = new byte[planes[0].getRowStride()];
-        if (VERBOSE) ;
         int channelOffset = 0;
         int outputStride = 1;
         for (int i = 0; i < planes.length; i++) {
@@ -331,13 +373,6 @@ public class VideoToFrames implements Runnable {
             ByteBuffer buffer = planes[i].getBuffer();
             int rowStride = planes[i].getRowStride();
             int pixelStride = planes[i].getPixelStride();
-            if (VERBOSE) {
-                
-                
-                
-                
-                
-            }
             int shift = (i == 0) ? 0 : 1;
             int w = width >> shift;
             int h = height >> shift;
@@ -360,12 +395,9 @@ public class VideoToFrames implements Runnable {
                     buffer.position(buffer.position() + rowStride - length);
                 }
             }
-            if (VERBOSE) ;
         }
         return data;
     }
-
-
 }
 
 enum OutputImageFormat {
@@ -382,6 +414,3 @@ enum OutputImageFormat {
         return friendlyName;
     }
 }
-
-
-

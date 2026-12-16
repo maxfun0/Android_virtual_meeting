@@ -139,7 +139,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
         // Mic injection: feed virtual.mp4 audio into AudioRecord.read()
-        // Enable by creating mic-audio.jpg in Camera1/ dir.
+        // Controlled via VcamConfig (OutProvider -> SharedPreferences), no .jpg flags.
         if (!BuildConfig.APPLICATION_ID.equals(lpparam.packageName)) {
             AudioInjector.loadNativeOnce(modulePath, lpparam.packageName);
         }
@@ -150,8 +150,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void beforeHookedMethod(MethodHookParam param) {
                 File file = new File(video_path + "virtual.mp4");
                 if (file.exists()) {
-                    File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()){
+                    if (VcamConfig.isDisabled()) {
                         return;
                     }
                     if (is_hooked) {
@@ -182,8 +181,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     param.args[0] = fake_SurfaceTexture;
                 } else {
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
+                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (toast_content != null && need_to_show_toast) {
                         try {
                             Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
@@ -206,13 +204,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
                 c2_state_cb = (CameraDevice.StateCallback) param.args[1];
                 c2_state_callback = param.args[1].getClass();
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -241,13 +237,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         return;
                     }
                     c2_state_cb = (CameraDevice.StateCallback) param.args[2];
-                    File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (VcamConfig.isDisabled()) {
                         return;
                     }
                     File file = new File(video_path + "virtual.mp4");
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
+                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (!file.exists()) {
                         if (toast_content != null && need_to_show_toast) {
                             try {
@@ -321,8 +315,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 super.beforeHookedMethod(param);
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 
                 if (toast_content != null && need_to_show_toast) {
                     try {
@@ -341,11 +334,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 if (param.args[0] instanceof Application) {
                     try {
                         toast_content = ((Application) param.args[0]).getApplicationContext();
+                        VcamConfig.init(toast_content);
                         AudioInjector.initContext(toast_content);
                     } catch (Exception ee) {
                         
                     }
-                    File force_private = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/private_dir.jpg");
+                    boolean force_private = false;
                     if (toast_content != null) {//后半段用于强制私有目录
                         int auth_statue = 0;
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -367,7 +361,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             }
                         }
                         //权限判断完毕
-                        if (auth_statue < 1 || force_private.exists()) {
+                        if (auth_statue < 1 || force_private) {
                             File shown_file = new File(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/");
                             if ((!shown_file.isDirectory()) && shown_file.exists()) {
                                 shown_file.delete();
@@ -376,8 +370,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 shown_file.mkdir();
                             }
                             shown_file = new File(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/" + "has_shown");
-                            File toast_force_file = new File(Environment.getExternalStorageDirectory().getPath()+ "/DCIM/Camera1/force_show.jpg");
-                            if ((!lpparam.packageName.equals(BuildConfig.APPLICATION_ID)) && ((!shown_file.exists()) || toast_force_file.exists())) {
+                            if ((!lpparam.packageName.equals(BuildConfig.APPLICATION_ID)) && (!shown_file.exists()) && !VcamConfig.isNoToast()) {
                                 try {
                                     Toast.makeText(toast_content, lpparam.packageName+"未授予读取本地目录权限，请检查权限\nCamera1目前重定向为 " + toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/", Toast.LENGTH_SHORT).show();
                                     FileOutputStream fos = new FileOutputStream(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/" + "has_shown");
@@ -431,8 +424,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -443,12 +435,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     return;
                 }
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 is_someone_playing = false;
-                AudioInjector.seekToStart();
+                if (!MediaSyncClock.isAudioActive()) AudioInjector.seekToStart();
                 start_preview_camera = (Camera) param.thisObject;
                 if (ori_holder != null) {
 
@@ -463,8 +454,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         return;
                     }
                     mplayer1.setSurface(ori_holder.getSurface());
-                    File sfile = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no-silent.jpg");
-                    if (!(sfile.exists() && (!is_someone_playing))) {
+                    if (!(VcamConfig.isPlaySound() && (!is_someone_playing))) {
                         mplayer1.setVolume(0, 0);
                         is_someone_playing = false;
                     } else {
@@ -505,8 +495,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
                     mMediaPlayer.setSurface(mSurface);
 
-                    File sfile = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no-silent.jpg");
-                    if (!(sfile.exists() && (!is_someone_playing))) {
+                    if (!(VcamConfig.isPlaySound() && (!is_someone_playing))) {
                         mMediaPlayer.setVolume(0, 0);
                         is_someone_playing = false;
                     } else {
@@ -536,8 +525,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -548,8 +536,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     return;
                 }
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 mcamera1 = (Camera) param.thisObject;
@@ -586,8 +573,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -601,8 +587,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 if (param.args[0].equals(c2_virtual_surface)) {
                     return;
                 }
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 String surfaceInfo = param.args[0].toString();
@@ -649,8 +634,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -661,8 +645,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     return;
                 }
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 Surface rm_surf = (Surface) param.args[0];
@@ -697,8 +680,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 // is now guarded per-surface, so re-running it is cheap.
                 c2_builder = (CaptureRequest.Builder) param.thisObject;
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists() && need_to_show_toast) {
                     if (toast_content != null) {
                         try {
@@ -710,8 +692,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
 
-                File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                if (control_file.exists()) {
+                if (VcamConfig.isDisabled()) {
                     return;
                 }
                 
@@ -748,8 +729,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 c2_ori_width = (int) param.args[0];
                 c2_ori_height = (int) param.args[1];
                 imageReaderFormat = (int) param.args[2];
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (toast_content != null && need_to_show_toast) {
                     try {
                     } catch (Exception e) {
@@ -936,9 +916,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     // values as landscape (gravity along +x) without modifying video.
     private void hookSensorLandscape(ClassLoader cl) {
         try {
-            File flag = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/sensor_land.jpg");
-            if (!flag.exists()) return;
             // Wrap listeners at registration: modify accel/gravity events
             // before Tencent's listener sees them.
             XC_MethodHook wrap = new XC_MethodHook() {
@@ -957,6 +934,10 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 (android.hardware.SensorEventListener) orig;
                         param.args[0] = new android.hardware.SensorEventListener() {
                             @Override public void onSensorChanged(android.hardware.SensorEvent e) {
+                                if (!VcamConfig.isSensorLand()) {
+                                    listener.onSensorChanged(e);
+                                    return;
+                                }
                                 try {
                                     int type = e.sensor.getType();
                                     if ((type == android.hardware.Sensor.TYPE_ACCELEROMETER
@@ -1023,9 +1004,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     // Actively counter-rotate the preview view itself.
     private void hookPreviewViewRotation(ClassLoader cl) {
         try {
-            File flag = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/sensor_land.jpg");
-            if (!flag.exists()) return;
             XC_MethodHook scan = new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     previewScanActivity = new java.lang.ref.WeakReference<>(
@@ -1042,6 +1020,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     final Runnable[] loop = new Runnable[1];
                     loop[0] = () -> {
                         h.postDelayed(loop[0], 1000);
+                        if (!VcamConfig.isSensorLand()) return;
                         try {
                             android.app.Activity a = previewScanActivity == null
                                     ? null : previewScanActivity.get();
@@ -1133,7 +1112,16 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             try {
                 syncOneFromModule("virtual.mp4");
                 syncOneFromModule("1000.bmp");
-                syncOneFromModule("mic-audio.jpg");
+                // Remove any legacy marker files left in target private dir by older builds
+                try {
+                    File privDir = new File(toast_content.getFilesDir(), "Camera1");
+                    File[] files = privDir.listFiles();
+                    if (files != null) {
+                        for (File f : files) {
+                            if (f.getName().endsWith(".jpg")) f.delete();
+                        }
+                    }
+                } catch (Throwable ignored) {}
             } catch (Throwable th) {
                 
             }
@@ -1190,19 +1178,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
 
-    private static volatile long lastDisableCheck = 0;
-    private static volatile boolean lastDisableValue = false;
     static boolean isModuleDisabled() {
-        long now = System.currentTimeMillis();
-        if (now - lastDisableCheck < 1000) return lastDisableValue;
-        lastDisableCheck = now;
-        try {
-            lastDisableValue = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/disable.jpg").exists();
-        } catch (Throwable th) {
-            lastDisableValue = false;
-        }
-        return lastDisableValue;
+        return VcamConfig.isDisabled();
     }
 
     private void stopAllPlayers() {
@@ -1229,13 +1206,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     // are untouched. Returns true if decoder preview started.
     private boolean startPreviewDecoder(Surface surf, boolean first) {
         try {
-            File flag = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/sensor_land.jpg");
-            if (!flag.exists() || surf == null) return false;
-            File sfile = new File(Environment.getExternalStorageDirectory().getPath()
-                    + "/DCIM/Camera1/no-silent.jpg");
+            if (!VcamConfig.isSensorLand() || surf == null) return false;
             PreviewRotator r = new PreviewRotator(surf,
-                    video_path + "virtual.mp4", !sfile.exists());
+                    video_path + "virtual.mp4", !VcamConfig.isPlaySound());
             r.start();
             if (first) previewRotator0 = r; else previewRotator1 = r;
             return true;
@@ -1328,60 +1301,58 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
 
         if (c2_preview_Surfcae != null && !c2_preview_Surfcae.equals(preview0Playing)) {
-            if (c2_player == null) {
-                c2_player = new MediaPlayer();
-            } else {
-                c2_player.release();
-                c2_player = new MediaPlayer();
+            if (c2_player != null) {
+                try { c2_player.release(); } catch (Throwable ignored) {}
+                c2_player = null;
             }
             preview0Playing = c2_preview_Surfcae;
             boolean previewDec0 = startPreviewDecoder(c2_preview_Surfcae, true);
-            if (!previewDec0) c2_player.setSurface(c2_preview_Surfcae);
-            File sfile = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no-silent.jpg");
-            if (!sfile.exists()) {
-                c2_player.setVolume(0, 0);
-            }
-            c2_player.setLooping(true);
-
-            try {
-                c2_player.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                    public void onPrepared(MediaPlayer mp) {
-                        c2_player.start();
-                    }
-                });
-                c2_player.setDataSource(video_path + "virtual.mp4");
-                c2_player.prepareAsync();
-            } catch (Exception e) {
-                
+            if (!previewDec0) {
+                c2_player = new MediaPlayer();
+                c2_player.setSurface(c2_preview_Surfcae);
+                if (!VcamConfig.isPlaySound()) {
+                    c2_player.setVolume(0, 0);
+                }
+                c2_player.setLooping(true);
+                try {
+                    c2_player.setOnPreparedListener(mp -> {
+                        long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+                        if (syncMs > 100 && syncMs < mp.getDuration()) {
+                            mp.seekTo((int) syncMs);
+                        }
+                        mp.start();
+                    });
+                    c2_player.setDataSource(video_path + "virtual.mp4");
+                    c2_player.prepareAsync();
+                } catch (Exception ignored) {}
             }
         }
 
         if (c2_preview_Surfcae_1 != null && !c2_preview_Surfcae_1.equals(preview1Playing)) {
-            if (c2_player_1 == null) {
-                c2_player_1 = new MediaPlayer();
-            } else {
-                c2_player_1.release();
-                c2_player_1 = new MediaPlayer();
+            if (c2_player_1 != null) {
+                try { c2_player_1.release(); } catch (Throwable ignored) {}
+                c2_player_1 = null;
             }
             preview1Playing = c2_preview_Surfcae_1;
             boolean previewDec1 = startPreviewDecoder(c2_preview_Surfcae_1, false);
-            if (!previewDec1) c2_player_1.setSurface(c2_preview_Surfcae_1);
-            File sfile = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no-silent.jpg");
-            if (!sfile.exists()) {
-                c2_player_1.setVolume(0, 0);
-            }
-            c2_player_1.setLooping(true);
-
-            try {
-                c2_player_1.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
-                    public void onPrepared(MediaPlayer mp) {
-                        c2_player_1.start();
-                    }
-                });
-                c2_player_1.setDataSource(video_path + "virtual.mp4");
-                c2_player_1.prepareAsync();
-            } catch (Exception e) {
-                
+            if (!previewDec1) {
+                c2_player_1 = new MediaPlayer();
+                c2_player_1.setSurface(c2_preview_Surfcae_1);
+                if (!VcamConfig.isPlaySound()) {
+                    c2_player_1.setVolume(0, 0);
+                }
+                c2_player_1.setLooping(true);
+                try {
+                    c2_player_1.setOnPreparedListener(mp -> {
+                        long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+                        if (syncMs > 100 && syncMs < mp.getDuration()) {
+                            mp.seekTo((int) syncMs);
+                        }
+                        mp.start();
+                    });
+                    c2_player_1.setDataSource(video_path + "virtual.mp4");
+                    c2_player_1.prepareAsync();
+                } catch (Exception ignored) {}
             }
         }
         // Feed any additional reader surfaces beyond the first two.
@@ -1403,8 +1374,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
             }
         }
-        if (newDecoderStarted) {
-            AudioInjector.seekToStart();
+        if (newDecoderStarted && !MediaSyncClock.isAudioActive()) {
+            // Audio not running yet; video will lead via MediaSyncClock until mic turns on
         }
     }
 
@@ -1477,8 +1448,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 
 
                 File file = new File(video_path + "virtual.mp4");
-                File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                need_to_show_toast = !toast_control.exists();
+                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
                     if (toast_content != null && need_to_show_toast) {
                         try {
@@ -1659,8 +1629,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     onemwidth = loaclcam.getParameters().getPreviewSize().width;
                     onemhight = loaclcam.getParameters().getPreviewSize().height;
                     
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
+                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (toast_content != null && need_to_show_toast) {
                         try {
                             Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：JPEG", Toast.LENGTH_SHORT).show();
@@ -1668,8 +1637,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             
                         }
                     }
-                    File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (VcamConfig.isDisabled()) {
                         return;
                     }
 
@@ -1700,8 +1668,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     onemwidth = loaclcam.getParameters().getPreviewSize().width;
                     onemhight = loaclcam.getParameters().getPreviewSize().height;
                     
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
+                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (toast_content != null && need_to_show_toast) {
                         try {
                             Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：YUV_420_888", Toast.LENGTH_SHORT).show();
@@ -1709,8 +1676,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             
                         }
                     }
-                    File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-                    if (control_file.exists()) {
+                    if (VcamConfig.isDisabled()) {
                         return;
                     }
                     input = getYUVByBitmap(getBMP(video_path + "1000.bmp"));
@@ -1725,13 +1691,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private void process_callback(XC_MethodHook.MethodHookParam param) {
         Class preview_cb_class = param.args[0].getClass();
         int need_stop = 0;
-        File control_file = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "disable.jpg");
-        if (control_file.exists()) {
+        if (VcamConfig.isDisabled()) {
             need_stop = 1;
         }
         File file = new File(video_path + "virtual.mp4");
-        File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-        need_to_show_toast = !toast_control.exists();
+        need_to_show_toast = !VcamConfig.isNoToast();
         if (!file.exists()) {
             if (toast_content != null && need_to_show_toast) {
                 try {
@@ -1758,8 +1722,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     mhight = camera_onPreviewFrame.getParameters().getPreviewSize().height;
                     int frame_Rate = camera_onPreviewFrame.getParameters().getPreviewFrameRate();
                     
-                    File toast_control = new File(Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/" + "no_toast.jpg");
-                    need_to_show_toast = !toast_control.exists();
+                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (toast_content != null && need_to_show_toast) {
                         try {
                             Toast.makeText(toast_content, "发现预览\n宽：" + mwidth + "\n高：" + mhight + "\n" + "需要视频分辨率与其完全相同", Toast.LENGTH_SHORT).show();

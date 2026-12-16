@@ -4,23 +4,20 @@ package com.example.vcam;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.Application;
-import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
-import android.util.Log;
-import android.widget.Button;
-import android.widget.CompoundButton;
-import android.media.MediaMetadataRetriever;
 import android.provider.DocumentsContract;
 import android.provider.Settings;
-import android.widget.Switch;
-import android.graphics.Bitmap;
+import android.widget.Button;
 import android.widget.ImageView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -33,6 +30,7 @@ import java.io.OutputStream;
 
 public class MainActivity extends Activity {
 
+    private Switch sensor_land_switch;
     private Switch disable_switch;
     private Switch play_sound_switch;
     private Switch disable_toast_switch;
@@ -41,7 +39,69 @@ public class MainActivity extends Activity {
     private ImageView video_thumb;
     private static final int REQ_IMPORT_VIDEO = 1001;
     private static final int REQ_GRANT_TENCENT_DIR = 1002;
-    private static final String TENCENT_DIR = "/Android/data/com.tencent.wemeet.app/files/Camera1/";
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(OutProvider.PREFS_NAME, MODE_PRIVATE);
+    }
+
+    private void setPrefFlag(String key, boolean value) {
+        prefs().edit().putBoolean(key, value).commit();
+        notifyConfigChanged();
+    }
+
+    private void notifyConfigChanged() {
+        try {
+            Intent i1 = new Intent(VcamConfig.ACTION_CONFIG_CHANGED);
+            i1.setPackage("com.tencent.wemeet.app");
+            sendBroadcast(i1);
+        } catch (Exception ignored) {
+        }
+        try {
+            sendBroadcast(new Intent(VcamConfig.ACTION_CONFIG_CHANGED));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /**
+     * One-time migration from legacy .jpg flag files to SharedPreferences,
+     * followed by cleanup of all leftover .jpg flag files.
+     */
+    private void migrateAndCleanLegacyFlags() {
+        SharedPreferences sp = prefs();
+        File dcimDir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1");
+        File outDir = new File(getFilesDir(), "out");
+
+        if (!sp.getBoolean("migrated_prefs_v5", false)) {
+            SharedPreferences.Editor ed = sp.edit();
+            if (new File(dcimDir, "sensor_land.jpg").exists()) ed.putBoolean(OutProvider.KEY_SENSOR_LAND, true);
+            if (new File(dcimDir, "disable.jpg").exists() || new File(outDir, "disable.jpg").exists()) {
+                ed.putBoolean(OutProvider.KEY_DISABLED, true);
+            }
+            if (new File(dcimDir, "no-silent.jpg").exists()) ed.putBoolean(OutProvider.KEY_PLAY_SOUND, true);
+            if (new File(dcimDir, "no_toast.jpg").exists()) ed.putBoolean(OutProvider.KEY_NO_TOAST, true);
+            if (new File(dcimDir, "mic-audio.jpg").exists() || new File(outDir, "mic-audio.jpg").exists()) {
+                ed.putBoolean(OutProvider.KEY_MIC_ENABLED, true);
+            }
+            ed.putBoolean("migrated_prefs_v5", true).commit();
+        }
+
+        // Remove any legacy .jpg flag files so DCIM/Gallery stays completely clean
+        String[] legacyFlags = {
+                "sensor_land.jpg", "disable.jpg", "no-silent.jpg", "no_toast.jpg",
+                "mic-audio.jpg", "private_dir.jpg", "force_show.jpg",
+                "adapt.jpg", "crop.jpg", "landscape.jpg"
+        };
+        for (String name : legacyFlags) {
+            try {
+                File f1 = new File(dcimDir, name);
+                if (f1.exists()) f1.delete();
+            } catch (Exception ignored) {}
+            try {
+                File f2 = new File(outDir, name);
+                if (f2.exists()) f2.delete();
+            } catch (Exception ignored) {}
+        }
+    }
 
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
@@ -49,10 +109,10 @@ public class MainActivity extends Activity {
         if (grantResults.length > 0) {
             if (grantResults[0] == PackageManager.PERMISSION_DENIED) {
                 Toast.makeText(MainActivity.this, R.string.permission_lack_warn, Toast.LENGTH_SHORT).show();
-            }else {
-                File camera_dir = new File (Environment.getExternalStorageDirectory().getAbsolutePath()+"/DCIM/Camera1/");
-                if (!camera_dir.exists()){
-                    camera_dir.mkdir();
+            } else {
+                File camera_dir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/");
+                if (!camera_dir.exists()) {
+                    camera_dir.mkdirs();
                 }
             }
         }
@@ -61,7 +121,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        sync_statue_with_files();
+        sync_statue_with_prefs();
         update_video_status();
     }
 
@@ -70,6 +130,9 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        migrateAndCleanLegacyFlags();
+
+        sensor_land_switch = findViewById(R.id.sensor_land_switch);
         disable_switch = findViewById(R.id.switch2);
         play_sound_switch = findViewById(R.id.switch3);
         disable_toast_switch = findViewById(R.id.switch5);
@@ -77,28 +140,13 @@ public class MainActivity extends Activity {
         video_status = findViewById(R.id.video_status);
         video_thumb = findViewById(R.id.video_thumb);
 
-
-
-        Switch sensor_land_switch = findViewById(R.id.sensor_land_switch);
-        sensor_land_switch.setChecked(new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                + "/DCIM/Camera1/sensor_land.jpg").exists());
         sensor_land_switch.setOnCheckedChangeListener((btn, b) -> {
             if (!btn.isPressed()) return;
-            if (!has_permission()) {
-                request_permission();
-                btn.setChecked(new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                        + "/DCIM/Camera1/sensor_land.jpg").exists());
-                return;
-            }
-            File f = new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                    + "/DCIM/Camera1/sensor_land.jpg");
-            try {
-                if (b) { f.getParentFile().mkdirs(); f.createNewFile(); }
-                else f.delete();
-            } catch (Exception ignored) {}
-            Toast.makeText(this, b ? "已开启传感器伪装横屏，重启腾讯会议生效" : "已关闭传感器伪装横屏，重启腾讯会议生效",
+            setPrefFlag(OutProvider.KEY_SENSOR_LAND, b);
+            Toast.makeText(this, b ? "已开启传感器伪装横屏" : "已关闭传感器伪装横屏",
                     Toast.LENGTH_SHORT).show();
         });
+
         Button clear_button = findViewById(R.id.clear_button);
         clear_button.setOnClickListener(v -> {
             File dir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/");
@@ -111,139 +159,60 @@ public class MainActivity extends Activity {
             if (internal.exists() && internal.delete()) n++;
             getSharedPreferences("vcam", MODE_PRIVATE).edit()
                     .putString("last_import_result", "已清除素材 " + n + " 个文件").apply();
+            notifyConfigChanged();
             Toast.makeText(this, "已清除素材 " + n + " 个文件", Toast.LENGTH_SHORT).show();
             update_video_status();
         });
+
         Button import_button = findViewById(R.id.import_button);
         import_button.setOnClickListener(v -> {
-            if (!has_permission()) {
-                request_permission();
-                Toast.makeText(this, "请先授予文件访问权限，再点导入", Toast.LENGTH_LONG).show();
-                return;
-            }
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("video/*");
             startActivityForResult(intent, REQ_IMPORT_VIDEO);
         });
-        update_video_status();
-
-
-
-        sync_statue_with_files();
-
-
 
         disable_switch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    setFlagFile("disable.jpg", b);
-                }
-                sync_statue_with_files();
+                setPrefFlag(OutProvider.KEY_DISABLED, b);
+                sync_statue_with_prefs();
             }
         });
 
-
-        play_sound_switch.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
-            @Override
-            public void onCheckedChanged(CompoundButton compoundButton, boolean b) {
-                if (compoundButton.isPressed()) {
-                    if (!has_permission()) {
-                        request_permission();
-                    } else {
-                        File play_sound_switch = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no-silent.jpg");
-                        if (play_sound_switch.exists() != b){
-                            if (b){
-                                try {
-                                    play_sound_switch.createNewFile();
-                                } catch (IOException e) {
-                                    e.printStackTrace();
-                                }
-                            }else {
-                                play_sound_switch.delete();
-                            }
-                        }
-                    }
-                    if (b) {
-                        setFlagFile("mic-audio.jpg", false);
-                    }
-                    sync_statue_with_files();
+        play_sound_switch.setOnCheckedChangeListener((compoundButton, b) -> {
+            if (compoundButton.isPressed()) {
+                SharedPreferences.Editor ed = prefs().edit().putBoolean(OutProvider.KEY_PLAY_SOUND, b);
+                if (b) {
+                    ed.putBoolean(OutProvider.KEY_MIC_ENABLED, false);
                 }
+                ed.commit();
+                notifyConfigChanged();
+                sync_statue_with_prefs();
             }
         });
-
-
 
         disable_toast_switch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    File disable_toast_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no_toast.jpg");
-                    if (disable_toast_file.exists() != b){
-                        if (b){
-                            try {
-                                disable_toast_file.createNewFile();
-                            } catch (IOException e) {
-                                e.printStackTrace();
-                            }
-                        }else {
-                            disable_toast_file.delete();
-                        }
-                    }
-                }
-                sync_statue_with_files();
+                setPrefFlag(OutProvider.KEY_NO_TOAST, b);
+                sync_statue_with_prefs();
             }
         });
 
         mic_audio_switch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (compoundButton.isPressed()) {
-                if (!has_permission()) {
-                    request_permission();
-                } else {
-                    setFlagFile("mic-audio.jpg", b);
-                    if (b) {
-                        new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                                + "/DCIM/Camera1/no-silent.jpg").delete();
-                    }
+                SharedPreferences.Editor ed = prefs().edit().putBoolean(OutProvider.KEY_MIC_ENABLED, b);
+                if (b) {
+                    ed.putBoolean(OutProvider.KEY_PLAY_SOUND, false);
                 }
-                sync_statue_with_files();
+                ed.commit();
+                notifyConfigChanged();
+                sync_statue_with_prefs();
             }
         });
 
-
+        sync_statue_with_prefs();
+        update_video_status();
     }
-
-    private void setFlagFile(String name, boolean enabled) {
-        File[] targets = new File[] {
-            new File(new File(getFilesDir(), "out"), name),
-            new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/" + name)
-        };
-        for (File f : targets) {
-            try {
-                if (enabled) {
-                    if (f.getParentFile() != null && !f.getParentFile().exists()) {
-                        f.getParentFile().mkdirs();
-                    }
-                    try (FileOutputStream fos = new FileOutputStream(f)) {
-                        fos.write('1');
-                    }
-                } else {
-                    if (f.exists()) f.delete();
-                }
-            } catch (Exception ignored) {
-            }
-        }
-    }
-
-    private boolean isFlagFileSet(String name) {
-        File internal = new File(new File(getFilesDir(), "out"), name);
-        File dcim = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/" + name);
-        return internal.exists() || dcim.exists();
-    }
-
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
@@ -279,11 +248,6 @@ public class MainActivity extends Activity {
         new Thread(() -> {
             String msg;
             try {
-                // One copy only, into the module-internal material dir
-                // (files/out). Provider sync + push deliver it into
-                // Tencent's internal dir; the old flow copied the file
-                // up to four times (DCIM, Tencent external, internal
-                // mirror, root/SAF) and visibly lagged the phone.
                 File outDir = new File(getFilesDir(), "out");
                 if (!outDir.exists()) outDir.mkdirs();
                 File tmp = new File(outDir, "virtual.mp4.tmp");
@@ -302,30 +266,30 @@ public class MainActivity extends Activity {
                 sb.append("\nOK ").append(dest.getAbsolutePath())
                   .append(" ").append(dest.length()).append("B");
                 sb.append("\n画面适配：原样导入，未修改视频");
-                // DCIM compat copy for switch files / older paths:
-                // hard link if possible (no data copy), else copy.
-                try {
-                    File dcimDir = new File(Environment.getExternalStorageDirectory()
-                            .getAbsolutePath() + "/DCIM/Camera1/");
-                    if (!dcimDir.exists()) dcimDir.mkdirs();
-                    File dcimFile = new File(dcimDir, "virtual.mp4");
-                    if (dcimFile.exists()) dcimFile.delete();
+                if (has_permission()) {
                     try {
-                        java.nio.file.Files.createLink(dcimFile.toPath(), dest.toPath());
-                        sb.append("\nDCIM兼容副本：硬链接（未重复拷贝）");
-                    } catch (Exception linkFail) {
-                        try (InputStream in = new FileInputStream(dest);
-                             OutputStream out = new FileOutputStream(dcimFile)) {
-                            byte[] buf = new byte[1024 * 1024];
-                            int n;
-                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        File dcimDir = new File(Environment.getExternalStorageDirectory()
+                                .getAbsolutePath() + "/DCIM/Camera1/");
+                        if (!dcimDir.exists()) dcimDir.mkdirs();
+                        File dcimFile = new File(dcimDir, "virtual.mp4");
+                        if (dcimFile.exists()) dcimFile.delete();
+                        try {
+                            java.nio.file.Files.createLink(dcimFile.toPath(), dest.toPath());
+                            sb.append("\nDCIM兼容副本：硬链接（未重复拷贝）");
+                        } catch (Exception linkFail) {
+                            try (InputStream in = new FileInputStream(dest);
+                                 OutputStream out = new FileOutputStream(dcimFile)) {
+                                byte[] buf = new byte[1024 * 1024];
+                                int n;
+                                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                            }
+                            sb.append("\nDCIM兼容副本：已拷贝");
                         }
-                        sb.append("\nDCIM兼容副本：已拷贝");
+                    } catch (Exception e) {
+                        sb.append("\nDCIM兼容副本失败（不影响内部素材同步）：").append(e.getMessage());
                     }
-                } catch (Exception e) {
-                    sb.append("\nDCIM兼容副本失败（不影响内部素材同步）：").append(e.getMessage());
                 }
-                sb.append("\n已推送腾讯进程同步");
+                sb.append("\n已推送目标进程同步");
                 msg = "导入完成" + sb;
             } catch (Exception e) {
                 msg = "导入失败：" + e;
@@ -338,6 +302,7 @@ public class MainActivity extends Activity {
                 push.setPackage("com.tencent.wemeet.app");
                 sendBroadcast(push);
             } catch (Exception ignored) {}
+            notifyConfigChanged();
             runOnUiThread(() -> {
                 Toast.makeText(this, finalMsg, Toast.LENGTH_LONG).show();
                 update_video_status();
@@ -345,80 +310,13 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-
-
-
-    private String mirrorToInternal(File dcmiFile) {
-        try {
-            File dir = new File(getFilesDir(), "out");
-            if (!dir.exists()) dir.mkdirs();
-            File dest = new File(dir, "virtual.mp4");
-            // Write to a tmp file and rename, so a sync running at the
-            // same moment never copies a half-written material file.
-            File tmp = new File(dir, "virtual.mp4.tmp");
-            try (InputStream in = new FileInputStream(dcmiFile);
-                 OutputStream out = new FileOutputStream(tmp)) {
-                byte[] buf = new byte[1024 * 256];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                out.flush();
-            }
-            if (tmp.length() != dcmiFile.length()) {
-                tmp.delete();
-                return "模块内部素材镜像失败：大小不符 tmp=" + tmp.length()
-                        + " src=" + dcmiFile.length();
-            }
-            if (dest.exists()) dest.delete();
-            if (!tmp.renameTo(dest)) return "模块内部素材镜像失败：rename失败";
-            return "模块内部素材：files/out/virtual.mp4 " + dest.length() + "B（全机唯一源）";
-        } catch (Exception e) {
-            return "模块内部素材镜像失败：" + e.getMessage();
-        }
-    }
-
-
-
-
-
-
-
-    private String copyViaRoot(File src, File dest) {
-        try {
-            String script = "mkdir -p '" + dest.getParentFile().getAbsolutePath() + "'"
-                    + " && cp -f '" + src.getAbsolutePath() + "' '" + dest.getAbsolutePath() + "'"
-                    + " && chmod 664 '" + dest.getAbsolutePath() + "'"
-                    + " && sync && stat -c %s '" + dest.getAbsolutePath() + "'";
-            Process proc = Runtime.getRuntime().exec(new String[]{"su", "-c", script});
-            String out = new String(readAll(proc.getInputStream())).trim();
-            String err = new String(readAll(proc.getErrorStream())).trim();
-            int code = proc.waitFor();
-            if (code == 0 && out.equals(String.valueOf(src.length()))) {
-                return "成功 " + out + "B";
-            }
-            return "失败 code=" + code + " out=" + out + " err=" + err
-                    + "（请确认已给本App root权限，或点下方授权按钮）";
-        } catch (Exception e) {
-            return "失败：" + e + "（无root或未授权，请点下方授权按钮）";
-        }
-    }
-
-    private byte[] readAll(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-        byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-        return bos.toByteArray();
-    }
-
     private String copyViaSafTree(File src) {
         try {
             String uriStr = getSharedPreferences("vcam", MODE_PRIVATE).getString("tencent_tree_uri", null);
-            if (uriStr == null) return "未授权，请点“授权腾讯目录”按钮选择该文件夹";
+            if (uriStr == null) return "未授权";
             Uri treeUri = Uri.parse(uriStr);
             String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
             Uri treeDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
-            // If user granted .../files, descend into Camera1; if they
-            // granted .../files/Camera1 directly, write there.
             Uri targetDirUri = treeDocUri;
             if (!treeDocId.endsWith("Camera1")) {
                 Uri child = findChild(treeUri, treeDocId, "Camera1");
@@ -437,7 +335,7 @@ public class MainActivity extends Activity {
             Uri doc = DocumentsContract.createDocument(getContentResolver(), targetDirUri,
                     "video/mp4", "virtual.mp4");
             if (doc == null) return "失败：createDocument返回null";
-            try (InputStream in = new java.io.FileInputStream(src);
+            try (InputStream in = new FileInputStream(src);
                  OutputStream out = getContentResolver().openOutputStream(doc, "wt")) {
                 if (out == null) return "失败：openOutputStream返回null";
                 byte[] buf = new byte[1024 * 256];
@@ -480,11 +378,9 @@ public class MainActivity extends Activity {
             String last0 = getSharedPreferences("vcam", MODE_PRIVATE).getString("last_import_result", "");
             video_status.setText((last0.isEmpty() ? "" : "上次导入结果：\n" + last0 + "\n\n")
                     + "当前视频：无（点导入视频选择素材）");
+            if (video_thumb != null) video_thumb.setImageDrawable(null);
             return;
         }
-        String info = "";
-        // Metadata + thumbnail decode off the UI thread; a 1920x1080
-        // frame decode on the main thread visibly stutters import.
         final File videoFile = f;
         new Thread(() -> {
             String meta = "";
@@ -517,46 +413,15 @@ public class MainActivity extends Activity {
                 if (!metaFinal.isEmpty() && video_status != null) {
                     String cur = video_status.getText().toString();
                     if (!cur.contains(metaFinal)) {
-                        video_status.setText(cur.replace("当前视频：",
-                                "当前视频：" + metaFinal));
+                        video_status.setText(cur.replace("当前视频：", "当前视频：" + metaFinal));
                     }
                 }
             });
         }).start();
         String last = getSharedPreferences("vcam", MODE_PRIVATE).getString("last_import_result", "");
         video_status.setText((last.isEmpty() ? "" : "上次导入结果：\n" + last + "\n\n")
-                + "当前视频：" + info + String.format("%.1f MB", f.length() / 1048576.0)
-                + "\n" + f.getAbsolutePath()
-);
-    }
-
-    private void request_permission() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!Environment.isExternalStorageManager()) {
-                try {
-                    Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:" + getPackageName()));
-                    startActivity(intent);
-                } catch (Exception e) {
-                    try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
-                    catch (Exception ignored) {}
-                }
-            }
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (this.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED
-                    || this.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_DENIED) {
-                AlertDialog.Builder builder = new AlertDialog.Builder(MainActivity.this);
-                builder.setTitle(R.string.permission_lack_warn);
-                builder.setMessage(R.string.permission_description);
-
-                builder.setNegativeButton(R.string.negative, (dialogInterface, i) -> Toast.makeText(MainActivity.this, R.string.permission_lack_warn, Toast.LENGTH_SHORT).show());
-
-                builder.setPositiveButton(R.string.positive, (dialogInterface, i) -> requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1));
-                builder.show();
-            }
-        }
+                + "当前视频：" + String.format("%.1f MB", f.length() / 1048576.0)
+                + "\n" + f.getAbsolutePath());
     }
 
     private boolean has_permission() {
@@ -570,38 +435,12 @@ public class MainActivity extends Activity {
         return true;
     }
 
-
-    private void sync_statue_with_files() {
-        Log.d(this.getApplication().getPackageName(), "【VCAM】[sync]同步开关状态");
-
-        if (!has_permission()){
-            // Do not auto-open the all-files-access settings on every
-            // launch/resume; only request when the user taps import
-            // or a switch.
-        }else {
-            File camera_dir = new File (Environment.getExternalStorageDirectory().getAbsolutePath()+"/DCIM/Camera1");
-            if (!camera_dir.exists()){
-                camera_dir.mkdir();
-            }
-        }
-
-        disable_switch.setChecked(isFlagFileSet("disable.jpg"));
-
-        File play_sound_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no-silent.jpg");
-        play_sound_switch.setChecked(play_sound_file.exists());
-
-        File disable_toast_file = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/no_toast.jpg");
-        disable_toast_switch.setChecked(disable_toast_file.exists());
-
-        if (mic_audio_switch != null) {
-            mic_audio_switch.setChecked(isFlagFileSet("mic-audio.jpg"));
-        }
-
-
+    private void sync_statue_with_prefs() {
+        SharedPreferences sp = prefs();
+        if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
+        if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
+        if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
+        if (disable_toast_switch != null) disable_toast_switch.setChecked(sp.getBoolean(OutProvider.KEY_NO_TOAST, false));
+        if (mic_audio_switch != null) mic_audio_switch.setChecked(sp.getBoolean(OutProvider.KEY_MIC_ENABLED, false));
     }
-
-
 }
-
-
-
