@@ -103,10 +103,12 @@ public class MediaSyncClock {
         }
     }
 
-    /** Best current playback position (audio master preferred, else video) for local preview alignment. */
+    /** Best current playback position (mic audio master > local speaker player > video). */
     public static long getCurrentPositionUs() {
         long a = getAudioMasterPtsUs();
         if (a >= 0) return a;
+        long localSound = LocalSoundPlayer.getCurrentPositionUs();
+        if (localSound >= 0) return localSound;
         long v = getRecentVideoPtsUs();
         return Math.max(0L, v);
     }

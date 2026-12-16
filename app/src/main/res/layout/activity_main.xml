@@ -127,8 +127,7 @@
                 android:textStyle="bold" />
             <Switch android:id="@+id/switch2" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch2" android:textColor="#1E293B" android:textSize="15sp" />
             <Switch android:id="@+id/switch3" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch3" android:textColor="#1E293B" android:textSize="15sp" />
-            <Switch android:id="@+id/switch5" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch5" android:textColor="#1E293B" android:textSize="15sp" />
-            <Switch android:id="@+id/switch6" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch6" android:textColor="#1E293B" android:textSize="15sp" />
+<Switch android:id="@+id/switch6" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch6" android:textColor="#1E293B" android:textSize="15sp" />
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

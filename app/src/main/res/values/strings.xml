@@ -9,7 +9,6 @@
     <string name="switch3">Play sounds of videos</string>
     <string name="switch4">Force every app use private directory</string>
     <string name="gitee" translatable="false">Gitee平台（中国大陆更快）</string>
-    <string name="switch5">Disable toast message</string>
     <string name="switch6">Inject video audio into microphone</string>
     <string name="permission_lack_warn">Missing permissions</string>
     <string name="permission_description">The permission to access local storage is used to set up configuration files. If refused you need to set up file manually.</string>

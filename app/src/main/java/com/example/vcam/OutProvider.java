@@ -25,7 +25,6 @@ public class OutProvider extends ContentProvider {
     public static final String PREFS_NAME = "vcam_prefs";
     public static final String KEY_DISABLED = "disabled";
     public static final String KEY_PLAY_SOUND = "play_sound";
-    public static final String KEY_NO_TOAST = "no_toast";
     public static final String KEY_MIC_ENABLED = "mic_enabled";
     public static final String KEY_SENSOR_LAND = "sensor_land";
 
@@ -49,7 +48,6 @@ public class OutProvider extends ContentProvider {
             Bundle b = new Bundle();
             b.putBoolean(KEY_DISABLED, sp.getBoolean(KEY_DISABLED, false));
             b.putBoolean(KEY_PLAY_SOUND, sp.getBoolean(KEY_PLAY_SOUND, false));
-            b.putBoolean(KEY_NO_TOAST, sp.getBoolean(KEY_NO_TOAST, false));
             b.putBoolean(KEY_MIC_ENABLED, sp.getBoolean(KEY_MIC_ENABLED, false));
             b.putBoolean(KEY_SENSOR_LAND, sp.getBoolean(KEY_SENSOR_LAND, false));
             b.putBoolean("has_video", findMediaFile("virtual.mp4") != null);

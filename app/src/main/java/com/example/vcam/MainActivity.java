@@ -3,7 +3,6 @@ package com.example.vcam;
 
 import android.Manifest;
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -14,7 +13,6 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
-import android.provider.Settings;
 import android.widget.Button;
 import android.widget.ImageView;
 import android.widget.Switch;
@@ -33,7 +31,6 @@ public class MainActivity extends Activity {
     private Switch sensor_land_switch;
     private Switch disable_switch;
     private Switch play_sound_switch;
-    private Switch disable_toast_switch;
     private Switch mic_audio_switch;
     private TextView video_status;
     private ImageView video_thumb;
@@ -78,11 +75,13 @@ public class MainActivity extends Activity {
                 ed.putBoolean(OutProvider.KEY_DISABLED, true);
             }
             if (new File(dcimDir, "no-silent.jpg").exists()) ed.putBoolean(OutProvider.KEY_PLAY_SOUND, true);
-            if (new File(dcimDir, "no_toast.jpg").exists()) ed.putBoolean(OutProvider.KEY_NO_TOAST, true);
             if (new File(dcimDir, "mic-audio.jpg").exists() || new File(outDir, "mic-audio.jpg").exists()) {
                 ed.putBoolean(OutProvider.KEY_MIC_ENABLED, true);
             }
             ed.putBoolean("migrated_prefs_v5", true).commit();
+        }
+        if (sp.contains("no_toast")) {
+            sp.edit().remove("no_toast").commit();
         }
 
         // Remove any legacy .jpg flag files so DCIM/Gallery stays completely clean
@@ -135,7 +134,6 @@ public class MainActivity extends Activity {
         sensor_land_switch = findViewById(R.id.sensor_land_switch);
         disable_switch = findViewById(R.id.switch2);
         play_sound_switch = findViewById(R.id.switch3);
-        disable_toast_switch = findViewById(R.id.switch5);
         mic_audio_switch = findViewById(R.id.switch6);
         video_status = findViewById(R.id.video_status);
         video_thumb = findViewById(R.id.video_thumb);
@@ -187,13 +185,6 @@ public class MainActivity extends Activity {
                 }
                 ed.commit();
                 notifyConfigChanged();
-                sync_statue_with_prefs();
-            }
-        });
-
-        disable_toast_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                setPrefFlag(OutProvider.KEY_NO_TOAST, b);
                 sync_statue_with_prefs();
             }
         });
@@ -440,7 +431,6 @@ public class MainActivity extends Activity {
         if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
         if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
         if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
-        if (disable_toast_switch != null) disable_toast_switch.setChecked(sp.getBoolean(OutProvider.KEY_NO_TOAST, false));
         if (mic_audio_switch != null) mic_audio_switch.setChecked(sp.getBoolean(OutProvider.KEY_MIC_ENABLED, false));
     }
 }

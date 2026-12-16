@@ -30,7 +30,6 @@ import android.os.Environment;
 import android.os.Handler;
 import android.view.Surface;
 import android.view.SurfaceHolder;
-import android.widget.Toast;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -116,7 +115,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     public static SessionConfiguration fake_sessionConfiguration;
     public static SessionConfiguration sessionConfiguration;
     public static OutputConfiguration outputConfiguration;
-    public boolean need_to_show_toast = true;
 
     public static int c2_ori_width = 1280;
     public static int c2_ori_height = 720;
@@ -183,14 +181,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     param.args[0] = fake_SurfaceTexture;
                 } else {
-                    need_to_show_toast = !VcamConfig.isNoToast();
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                 }
             }
         });
@@ -210,15 +200,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 
@@ -243,15 +225,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         return;
                     }
                     File file = new File(video_path + "virtual.mp4");
-                    need_to_show_toast = !VcamConfig.isNoToast();
                     if (!file.exists()) {
-                        if (toast_content != null && need_to_show_toast) {
-                            try {
-                                Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                            } catch (Exception ee) {
-                                
-                            }
-                        }
                         return;
                     }
                     c2_state_callback = param.args[2].getClass();
@@ -317,15 +291,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 super.beforeHookedMethod(param);
-                need_to_show_toast = !VcamConfig.isNoToast();
-                
-                if (toast_content != null && need_to_show_toast) {
-                    try {
-                        Toast.makeText(toast_content, "应用：" + lpparam.appInfo.name + "(" + lpparam.packageName + ")" + "触发了录像，但目前无法拦截", Toast.LENGTH_SHORT).show();
-                    }catch (Exception ee){
-                        
-                    }
-                }
             }
         });
 
@@ -371,19 +336,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             if (!shown_file.exists()) {
                                 shown_file.mkdir();
                             }
-                            shown_file = new File(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/" + "has_shown");
-                            if ((!lpparam.packageName.equals(BuildConfig.APPLICATION_ID)) && (!shown_file.exists()) && !VcamConfig.isNoToast()) {
-                                try {
-                                    Toast.makeText(toast_content, lpparam.packageName+"未授予读取本地目录权限，请检查权限\nCamera1目前重定向为 " + toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/", Toast.LENGTH_SHORT).show();
-                                    FileOutputStream fos = new FileOutputStream(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/" + "has_shown");
-                                    String info = "shown";
-                                    fos.write(info.getBytes());
-                                    fos.flush();
-                                    fos.close();
-                                } catch (Exception e) {
-                                    
-                                }
-                            }
+
                             video_path = toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/";
                         }else {
                             video_path = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/";
@@ -426,15 +379,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 if (VcamConfig.isDisabled()) {
@@ -442,6 +387,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
                 is_someone_playing = false;
                 if (!MediaSyncClock.isAudioActive()) AudioInjector.seekToStart();
+                LocalSoundPlayer.onVideoStarted();
                 start_preview_camera = (Camera) param.thisObject;
                 if (ori_holder != null) {
 
@@ -456,12 +402,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         return;
                     }
                     mplayer1.setSurface(ori_holder.getSurface());
-                    if (!(VcamConfig.isPlaySound() && (!is_someone_playing))) {
-                        mplayer1.setVolume(0, 0);
-                        is_someone_playing = false;
-                    } else {
-                        is_someone_playing = true;
-                    }
+                    mplayer1.setVolume(0, 0);
                     mplayer1.setLooping(true);
 
                     mplayer1.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
@@ -497,12 +438,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
                     mMediaPlayer.setSurface(mSurface);
 
-                    if (!(VcamConfig.isPlaySound() && (!is_someone_playing))) {
-                        mMediaPlayer.setVolume(0, 0);
-                        is_someone_playing = false;
-                    } else {
-                        is_someone_playing = true;
-                    }
+                    mMediaPlayer.setVolume(0, 0);
                     mMediaPlayer.setLooping(true);
 
                     mMediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
@@ -527,15 +463,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                 
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 if (VcamConfig.isDisabled()) {
@@ -575,15 +503,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 if (param.args[0].equals(c2_virtual_surface)) {
@@ -636,15 +556,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 if (VcamConfig.isDisabled()) {
@@ -699,15 +611,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 // is now guarded per-surface, so re-running it is cheap.
                 c2_builder = (CaptureRequest.Builder) param.thisObject;
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
-                if (!file.exists() && need_to_show_toast) {
-                    if (toast_content != null) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + lpparam.packageName + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
+                if (!file.exists()) {
                     return;
                 }
 
@@ -748,13 +652,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 c2_ori_width = (int) param.args[0];
                 c2_ori_height = (int) param.args[1];
                 imageReaderFormat = (int) param.args[2];
-                need_to_show_toast = !VcamConfig.isNoToast();
-                if (toast_content != null && need_to_show_toast) {
-                    try {
-                    } catch (Exception e) {
-                        
-                    }
-                }
             }
         });
 
@@ -1230,6 +1127,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         preview0Playing = null; preview1Playing = null;
         if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
         if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
+        LocalSoundPlayer.onVideoStopped();
     }
 
 
@@ -1243,7 +1141,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (first && previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
             if (!first && previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
             PreviewRotator r = new PreviewRotator(surf,
-                    video_path + "virtual.mp4", !VcamConfig.isPlaySound());
+                    video_path + "virtual.mp4", true);
             r.start();
             if (first) previewRotator0 = r; else previewRotator1 = r;
             return true;
@@ -1345,9 +1243,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (!previewDec0) {
                 c2_player = new MediaPlayer();
                 c2_player.setSurface(c2_preview_Surfcae);
-                if (!VcamConfig.isPlaySound()) {
-                    c2_player.setVolume(0, 0);
-                }
+                c2_player.setVolume(0, 0);
                 c2_player.setLooping(true);
                 try {
                     c2_player.setOnPreparedListener(mp -> {
@@ -1373,9 +1269,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (!previewDec1) {
                 c2_player_1 = new MediaPlayer();
                 c2_player_1.setSurface(c2_preview_Surfcae_1);
-                if (!VcamConfig.isPlaySound()) {
-                    c2_player_1.setVolume(0, 0);
-                }
+                c2_player_1.setVolume(0, 0);
                 c2_player_1.setLooping(true);
                 try {
                     c2_player_1.setOnPreparedListener(mp -> {
@@ -1409,8 +1303,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
             }
         }
-        if (newDecoderStarted && !MediaSyncClock.isAudioActive()) {
-            // Audio not running yet; video will lead via MediaSyncClock until mic turns on
+        if (newDecoderStarted || reader0Decoding != null || preview0Playing != null) {
+            LocalSoundPlayer.onVideoStarted();
         }
     }
 
@@ -1483,15 +1377,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 
 
                 File file = new File(video_path + "virtual.mp4");
-                need_to_show_toast = !VcamConfig.isNoToast();
                 if (!file.exists()) {
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "不存在替换视频\n" + toast_content.getPackageName() + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     return;
                 }
                 Class<?> devCls = param.args[0].getClass();
@@ -1667,15 +1553,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     Camera loaclcam = (Camera) paramd.args[1];
                     onemwidth = loaclcam.getParameters().getPreviewSize().width;
                     onemhight = loaclcam.getParameters().getPreviewSize().height;
-                    
-                    need_to_show_toast = !VcamConfig.isNoToast();
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：JPEG", Toast.LENGTH_SHORT).show();
-                        } catch (Exception e) {
-                            
-                        }
-                    }
                     if (VcamConfig.isDisabled()) {
                         return;
                     }
@@ -1706,15 +1583,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     Camera loaclcam = (Camera) paramd.args[1];
                     onemwidth = loaclcam.getParameters().getPreviewSize().width;
                     onemhight = loaclcam.getParameters().getPreviewSize().height;
-                    
-                    need_to_show_toast = !VcamConfig.isNoToast();
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "发现拍照\n宽：" + onemwidth + "\n高：" + onemhight + "\n格式：YUV_420_888", Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     if (VcamConfig.isDisabled()) {
                         return;
                     }
@@ -1734,15 +1602,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             need_stop = 1;
         }
         File file = new File(video_path + "virtual.mp4");
-        need_to_show_toast = !VcamConfig.isNoToast();
         if (!file.exists()) {
-            if (toast_content != null && need_to_show_toast) {
-                try {
-                    Toast.makeText(toast_content, "不存在替换视频\n" + toast_content.getPackageName() + "当前路径：" + video_path, Toast.LENGTH_SHORT).show();
-                } catch (Exception ee) {
-                    
-                }
-            }
             need_stop = 1;
         }
         int finalNeed_stop = need_stop;
@@ -1760,15 +1620,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     mwidth = camera_onPreviewFrame.getParameters().getPreviewSize().width;
                     mhight = camera_onPreviewFrame.getParameters().getPreviewSize().height;
                     int frame_Rate = camera_onPreviewFrame.getParameters().getPreviewFrameRate();
-                    
-                    need_to_show_toast = !VcamConfig.isNoToast();
-                    if (toast_content != null && need_to_show_toast) {
-                        try {
-                            Toast.makeText(toast_content, "发现预览\n宽：" + mwidth + "\n高：" + mhight + "\n" + "需要视频分辨率与其完全相同", Toast.LENGTH_SHORT).show();
-                        } catch (Exception ee) {
-                            
-                        }
-                    }
                     if (finalNeed_stop == 1) {
                         return;
                     }
@@ -1778,6 +1629,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     hw_decode_obj = new VideoToFrames();
                     hw_decode_obj.setSaveFrames("", OutputImageFormat.NV21);
                     hw_decode_obj.decode(video_path + "virtual.mp4");
+                    LocalSoundPlayer.onVideoStarted();
                     while (data_buffer == null) {
                     }
                     System.arraycopy(data_buffer, 0, paramd.args[0], 0, Math.min(data_buffer.length, ((byte[]) paramd.args[0]).length));

@@ -42,7 +42,6 @@ public class VcamConfig {
     private static volatile long lastRefreshMs = 0;
     private static volatile boolean disabled = false;
     private static volatile boolean playSound = false;
-    private static volatile boolean noToast = false;
     private static volatile boolean micEnabled = false;
     private static volatile boolean sensorLand = false;
     private static volatile boolean hasVideo = false;
@@ -124,6 +123,7 @@ public class VcamConfig {
         if (ctx == null) return;
 
         boolean prevMic = micEnabled;
+        boolean prevPlaySound = playSound;
         try {
             Bundle b = ctx.getContentResolver().call(PROVIDER_URI, "getFlags", null, null);
             if (b != null) {
@@ -135,14 +135,21 @@ public class VcamConfig {
                 disabled = dis;
                 hasVideo = hv;
                 boolean active = !dis && hv;
-                playSound = active && b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
-                noToast = b.getBoolean(OutProvider.KEY_NO_TOAST, false);
+                boolean ps = active && b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
+                playSound = ps;
                 sensorLand = active && b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
                 boolean mic = active && b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
                 micEnabled = mic;
 
-                if (initialized && prevMic != mic) {
-                    AudioInjector.onMicSwitchChanged(mic);
+                if (initialized) {
+                    if (prevMic != mic) {
+                        AudioInjector.onMicSwitchChanged(mic);
+                    }
+                    if (prevPlaySound != ps) {
+                        LocalSoundPlayer.onPlaySoundChanged(ps);
+                    }
+                } else if (ps) {
+                    LocalSoundPlayer.syncState();
                 }
                 initialized = true;
             }
@@ -170,11 +177,6 @@ public class VcamConfig {
     public static boolean isPlaySound() {
         refreshIfNeeded();
         return playSound;
-    }
-
-    public static boolean isNoToast() {
-        refreshIfNeeded();
-        return noToast;
     }
 
     public static boolean isMicEnabled() {

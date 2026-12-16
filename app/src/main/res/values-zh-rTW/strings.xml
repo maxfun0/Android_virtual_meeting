@@ -7,7 +7,6 @@
     <string name="switch2">臨時關閉模組</string>
     <string name="switch3">播放影片聲音</string>
     <string name="switch4">強制每個應用程式使用私有目錄（無論許可權如何）</string>
-    <string name="switch5">關閉提示消息</string>
     <string name="permission_lack_warn">無許可權</string>
     <string name="permission_description">存取本機目錄的許可權用於設定配置檔案，如果拒絕，您需要手動設定配置檔案。</string>
     <string name="positive">確定</string>
