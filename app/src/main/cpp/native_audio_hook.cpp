@@ -362,29 +362,37 @@ static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller,
     }
     if (!st) return;
 
-    // Hold per-queue cb_mtx so Clear()/Destroy() cannot free buffer pointers mid-write
-    std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
-    SlesBuf buf;
-    bool has_buf = false;
-    while (!st->pending.empty()) {
-        SlesBuf candidate = st->pending.front();
-        st->pending.pop_front();
-        if (candidate.gen == st->gen && candidate.ptr != nullptr && candidate.size > 0) {
-            buf = candidate;
-            has_buf = true;
-            break;
-        }
-    }
+    slAndroidSimpleBufferQueueCallback orig_cb = nullptr;
+    void *orig_ctx = nullptr;
+    {
+        // Hold per-queue cb_mtx ONLY while popping & writing buf.ptr so Clear()/Destroy()
+        // synchronize safely, then RELEASE cb_mtx before calling orig_cb (which calls Enqueue!).
+        std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+        orig_cb = st->orig_cb;
+        orig_ctx = st->orig_ctx;
 
-    if (has_buf) {
-        int bytes_per_frame = st->cfg.channel_count * ((st->cfg.format == 2) ? 4 : 2);
-        if (bytes_per_frame > 0) {
-            int32_t frames = static_cast<int32_t>(buf.size / bytes_per_frame);
-            fill_virtual_pcm(buf.ptr, frames, st->cfg, 2);
+        SlesBuf buf;
+        bool has_buf = false;
+        while (!st->pending.empty()) {
+            SlesBuf candidate = st->pending.front();
+            st->pending.pop_front();
+            if (candidate.gen == st->gen && candidate.ptr != nullptr && candidate.size > 0) {
+                buf = candidate;
+                has_buf = true;
+                break;
+            }
+        }
+
+        if (has_buf) {
+            int bytes_per_frame = st->cfg.channel_count * ((st->cfg.format == 2) ? 4 : 2);
+            if (bytes_per_frame > 0) {
+                int32_t frames = static_cast<int32_t>(buf.size / bytes_per_frame);
+                fill_virtual_pcm(buf.ptr, frames, st->cfg, 2);
+            }
         }
     }
-    if (st->orig_cb) {
-        st->orig_cb(caller, st->orig_ctx);
+    if (orig_cb) {
+        orig_cb(caller, orig_ctx);
     }
 }
 
@@ -561,19 +569,23 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
         if (is_recorder) {
             SLAndroidSimpleBufferQueueItf bq = *static_cast<SLAndroidSimpleBufferQueueItf *>(pInterface);
             if (bq && *bq) {
+                std::shared_ptr<SlesQueueState> existing_st;
                 {
                     std::lock_guard<std::mutex> lock(g_sles_mtx);
                     auto existing = g_sles_queues.find(bq);
                     if (existing != g_sles_queues.end() && existing->second) {
-                        std::lock_guard<std::mutex> cb_lock(existing->second->cb_mtx);
-                        existing->second->owner = self;
-                        existing->second->cfg = cfg;
+                        existing_st = existing->second;
                     } else {
                         auto st = std::make_shared<SlesQueueState>();
                         st->owner = self;
                         st->cfg = cfg;
                         g_sles_queues[bq] = st;
                     }
+                }
+                if (existing_st) {
+                    std::lock_guard<std::mutex> cb_lock(existing_st->cb_mtx);
+                    existing_st->owner = self;
+                    existing_st->cfg = cfg;
                 }
                 if (!g_sles_bq_hooked.exchange(true)) {
                     if ((*bq)->Enqueue) {

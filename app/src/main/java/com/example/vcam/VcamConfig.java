@@ -10,6 +10,8 @@ import android.os.Bundle;
 import android.os.Environment;
 
 import java.io.File;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.XposedHelpers;
@@ -18,6 +20,8 @@ import de.robv.android.xposed.XposedHelpers;
  * Centralized cross-process configuration cache for hooked target apps.
  * Reads all switch flags exclusively from OutProvider ("getFlags") backed by
  * SharedPreferences in the VCAM module app — no .jpg flag files are used.
+ * Hot-path reads are non-blocking and refresh asynchronously on a daemon thread
+ * so real-time audio/sensor callbacks never stall on Binder IPC.
  */
 public class VcamConfig {
 
@@ -27,6 +31,13 @@ public class VcamConfig {
 
     private static volatile Context appContext = null;
     private static final AtomicBoolean receiverRegistered = new AtomicBoolean(false);
+    private static final AtomicBoolean refreshInFlight = new AtomicBoolean(false);
+
+    private static final ExecutorService refreshExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "vcam-cfg-refresh");
+        t.setDaemon(true);
+        return t;
+    });
 
     private static volatile long lastRefreshMs = 0;
     private static volatile boolean disabled = false;
@@ -46,7 +57,7 @@ public class VcamConfig {
                 BroadcastReceiver r = new BroadcastReceiver() {
                     @Override
                     public void onReceive(Context c, Intent i) {
-                        forceRefresh();
+                        scheduleAsyncRefresh(true);
                     }
                 };
                 IntentFilter filter = new IntentFilter(ACTION_CONFIG_CHANGED);
@@ -76,14 +87,39 @@ public class VcamConfig {
 
     public static void forceRefresh() {
         lastRefreshMs = 0;
-        refreshIfNeeded();
+        doRefreshSync();
+    }
+
+    private static void scheduleAsyncRefresh(boolean force) {
+        long now = System.currentTimeMillis();
+        if (!force && (now - lastRefreshMs < CACHE_TTL_MS)) return;
+        if (!refreshInFlight.compareAndSet(false, true)) return;
+        try {
+            refreshExecutor.execute(() -> {
+                try {
+                    doRefreshSync();
+                } finally {
+                    refreshInFlight.set(false);
+                }
+            });
+        } catch (Throwable ignored) {
+            refreshInFlight.set(false);
+        }
     }
 
     public static void refreshIfNeeded() {
-        long now = System.currentTimeMillis();
-        if (now - lastRefreshMs < CACHE_TTL_MS) return;
-        lastRefreshMs = now;
+        if (!initialized) {
+            long now = System.currentTimeMillis();
+            if (now - lastRefreshMs >= CACHE_TTL_MS) {
+                doRefreshSync();
+            }
+            return;
+        }
+        scheduleAsyncRefresh(false);
+    }
 
+    private static void doRefreshSync() {
+        lastRefreshMs = System.currentTimeMillis();
         Context ctx = getContext();
         if (ctx == null) return;
 

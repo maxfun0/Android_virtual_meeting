@@ -1,6 +1,6 @@
-# android_virtual_cam（4.41）
+# android_virtual_cam（4.43）
 
-基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.41（versionCode 69）**。  
+基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.43（versionCode 71）**。  
 包名 `com.example.vcam`，compileSdk 31，targetSdk 35，minSdk 21，AGP 7.1.0，Gradle 7.2，JDK 11，NDK/CMake + ShadowHook (`arm64-v8a`)。
 
 ## 主要功能
@@ -42,4 +42,4 @@
 
 ## 说明
 
-本项目基于 `w2016561536/android_virtual_cam` 持续演进。旧版手动创建 `.jpg` 控制文件、转码适配与强制横屏流程均已废弃，以上为 4.41 当前流程。
+本项目基于 `w2016561536/android_virtual_cam` 持续演进。旧版手动创建 `.jpg` 控制文件、转码适配与强制横屏流程均已废弃，以上为 4.43 当前流程。
