@@ -9,8 +9,8 @@ android {
         applicationId "com.example.vcam"
         minSdk 21
         targetSdk 35
-        versionCode 68
-        versionName "4.40"
+        versionCode 69
+        versionName "4.41"
 
         testInstrumentationRunner "android.support.test.runner.AndroidJUnitRunner"
         ndk {

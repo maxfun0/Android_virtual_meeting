@@ -92,17 +92,18 @@ public class VcamConfig {
             Bundle b = ctx.getContentResolver().call(PROVIDER_URI, "getFlags", null, null);
             if (b != null) {
                 boolean dis = b.getBoolean(OutProvider.KEY_DISABLED, false);
-                disabled = dis;
-                playSound = b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
-                noToast = b.getBoolean(OutProvider.KEY_NO_TOAST, false);
-                sensorLand = b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
-                boolean mic = !dis && b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
-                micEnabled = mic;
                 boolean hv = b.getBoolean("has_video", false);
                 if (!hv) {
                     hv = localVideoExists();
                 }
+                disabled = dis;
                 hasVideo = hv;
+                boolean active = !dis && hv;
+                playSound = active && b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
+                noToast = b.getBoolean(OutProvider.KEY_NO_TOAST, false);
+                sensorLand = active && b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
+                boolean mic = active && b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
+                micEnabled = mic;
 
                 if (initialized && prevMic != mic) {
                     AudioInjector.onMicSwitchChanged(mic);

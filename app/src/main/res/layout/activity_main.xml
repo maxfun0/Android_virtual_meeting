@@ -106,7 +106,7 @@
                 android:layout_height="wrap_content"
                 android:paddingTop="8dp"
                 android:paddingBottom="8dp"
-                android:text="传感器伪装横屏（对方看到画面横躺时开，重启目标应用生效）"
+                android:text="传感器伪装横屏（对方看到画面横躺时开，仅模块启用时生效）"
                 android:textColor="#1E293B"
                 android:textSize="15sp" />
         </LinearLayout>

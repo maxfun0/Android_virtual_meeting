@@ -1018,9 +1018,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     // a new tree traversal every second each time the
                     // user switches apps and back.
                     final Runnable[] loop = new Runnable[1];
+                    final boolean[] transformed = new boolean[]{false};
                     loop[0] = () -> {
                         h.postDelayed(loop[0], 1000);
-                        if (!VcamConfig.isSensorLand()) return;
+                        boolean active = VcamConfig.isSensorLand();
+                        if (!active && !transformed[0]) return;
                         try {
                             android.app.Activity a = previewScanActivity == null
                                     ? null : previewScanActivity.get();
@@ -1034,6 +1036,17 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 if (!v.isShown()) continue;
                                 long area = (long) v.getWidth() * v.getHeight();
                                 if (area > bestArea) { bestArea = area; best = v; }
+                            }
+                            if (!active) {
+                                // Restore preview view when module is disabled or sensor_land is turned off
+                                if (best != null && (best.getRotation() != 0f
+                                        || best.getScaleX() != 1f || best.getScaleY() != 1f)) {
+                                    best.setRotation(0f);
+                                    best.setScaleX(1f);
+                                    best.setScaleY(1f);
+                                }
+                                transformed[0] = false;
+                                return;
                             }
                             // Only touch the view when something drifted,
                             // so the per-second scan does not invalidate
@@ -1057,6 +1070,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 best.setRotation(wantRotation);
                                 best.setScaleX(wantScale);
                                 best.setScaleY(wantScale);
+                                transformed[0] = (wantRotation != 0f || wantScale != 1f);
                             }
                         } catch (Throwable ignored) {}
                     };
@@ -1540,7 +1554,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
-                            if (param.args[1] != null) {
+                            if (param.args[1] != null && !isModuleDisabled()) {
                                 param.args[1] = Arrays.asList(c2_virtual_surface);
                                 
                                 if (param.args[2] != null) {
@@ -1557,7 +1571,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
-                            if (param.args[1] != null) {
+                            if (param.args[1] != null && !isModuleDisabled()) {
                                 outputConfiguration = new OutputConfiguration(c2_virtual_surface);
                                 param.args[0] = Arrays.asList(outputConfiguration);
                                 
@@ -1574,7 +1588,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
-                            if (param.args[0] != null) {
+                            if (param.args[0] != null && !isModuleDisabled()) {
                                 
                                 sessionConfiguration = (SessionConfiguration) param.args[0];
                                 outputConfiguration = new OutputConfiguration(c2_virtual_surface);
