@@ -120,7 +120,7 @@ public class VideoToFrames implements Runnable {
             decoder.start();
 
             decodeLoop(decoder, extractor, durationUs);
-        } catch (Exception ignored) {
+        } catch (Throwable ignored) {
         } finally {
             try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
             try { if (extractor != null) { extractor.release(); } } catch (Throwable ignored) {}
@@ -273,7 +273,17 @@ public class VideoToFrames implements Runnable {
                         }
                     }
 
-                    decoder.releaseOutputBuffer(outputBufferId, !dropLateFrame);
+                    if (play_surf != null && !play_surf.isValid()) {
+                        stopDecode = true;
+                        try { decoder.releaseOutputBuffer(outputBufferId, false); } catch (Throwable ignored) {}
+                        break;
+                    }
+                    try {
+                        decoder.releaseOutputBuffer(outputBufferId, !dropLateFrame && play_surf != null);
+                    } catch (Throwable t) {
+                        stopDecode = true;
+                        break;
+                    }
                     lastRenderedPtsUs = framePtsUs;
                     MediaSyncClock.onVideoFrame(lastRenderedPtsUs, durationUs);
                 } else {

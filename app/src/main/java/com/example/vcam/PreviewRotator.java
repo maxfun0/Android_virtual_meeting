@@ -44,6 +44,9 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
     public void stop() {
         running = false;
         synchronized (frameLock) { frameLock.notifyAll(); }
+        if (thread != null) {
+            thread.interrupt();
+        }
     }
 
     @Override public void onFrameAvailable(SurfaceTexture st) {
@@ -69,9 +72,28 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
         EGLContext context = EGL14.eglCreateContext(display, configs[0],
                 EGL14.EGL_NO_CONTEXT, contextAttribs, 0);
         int[] surfaceAttribs = {EGL14.EGL_NONE};
+        if (target == null || !target.isValid() || configs[0] == null) {
+            if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(display, context);
+            }
+            EGL14.eglTerminate(display);
+            return;
+        }
         EGLSurface eglSurface = EGL14.eglCreateWindowSurface(display, configs[0],
                 target, surfaceAttribs, 0);
-        EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context);
+        if (eglSurface == null || eglSurface == EGL14.EGL_NO_SURFACE) {
+            if (context != null && context != EGL14.EGL_NO_CONTEXT) {
+                EGL14.eglDestroyContext(display, context);
+            }
+            EGL14.eglTerminate(display);
+            return;
+        }
+        if (!EGL14.eglMakeCurrent(display, eglSurface, eglSurface, context)) {
+            EGL14.eglDestroySurface(display, eglSurface);
+            EGL14.eglDestroyContext(display, context);
+            EGL14.eglTerminate(display);
+            return;
+        }
 
         int[] textures = new int[1];
         GLES20.glGenTextures(1, textures, 0);
@@ -90,6 +112,10 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
         Surface input = new Surface(surfaceTexture);
         try {
             player = new MediaPlayer();
+            player.setOnErrorListener((mp, what, extra) -> {
+                running = false;
+                return true;
+            });
             player.setSurface(input);
             if (silent) player.setVolume(0, 0);
             player.setLooping(true);
@@ -152,8 +178,9 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
             GLES20.glVertexAttribPointer(texLoc, 2, GLES20.GL_FLOAT, false, 0, texBuf);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textures[0]);
+            if (!target.isValid()) break;
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4);
-            EGL14.eglSwapBuffers(display, eglSurface);
+            if (!EGL14.eglSwapBuffers(display, eglSurface)) break;
         }
         cleanup(display, eglSurface, context, input);
     }

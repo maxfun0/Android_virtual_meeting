@@ -135,6 +135,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             java.util.Collections.synchronizedMap(new HashMap<Surface, VideoToFrames>());
 
     public static Class c2_state_callback;
+    private static final java.util.Set<Class<?>> hookedCameraDeviceClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
     public Context toast_content;
 
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
@@ -651,15 +653,32 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 Surface rm_surf = (Surface) param.args[0];
                 if (rm_surf.equals(c2_preview_Surfcae)) {
                     c2_preview_Surfcae = null;
+                    preview0Playing = null;
+                    if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
+                    if (c2_player != null) { try { c2_player.release(); } catch (Throwable ignored) {} c2_player = null; }
                 }
                 if (rm_surf.equals(c2_preview_Surfcae_1)) {
                     c2_preview_Surfcae_1 = null;
+                    preview1Playing = null;
+                    if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
+                    if (c2_player_1 != null) { try { c2_player_1.release(); } catch (Throwable ignored) {} c2_player_1 = null; }
                 }
                 if (rm_surf.equals(c2_reader_Surfcae_1)) {
                     c2_reader_Surfcae_1 = null;
+                    reader1Decoding = null;
+                    if (c2_hw_decode_obj_1 != null) { try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj_1 = null; }
                 }
                 if (rm_surf.equals(c2_reader_Surfcae)) {
                     c2_reader_Surfcae = null;
+                    reader0Decoding = null;
+                    if (c2_hw_decode_obj != null) { try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj = null; }
+                }
+                synchronized (c2_reader_surfaces) {
+                    c2_reader_surfaces.remove(rm_surf);
+                }
+                VideoToFrames extraDec = readerDecoders.remove(rm_surf);
+                if (extraDec != null) {
+                    try { extraDec.stopDecode(); } catch (Throwable ignored) {}
                 }
 
                 
@@ -1221,6 +1240,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private boolean startPreviewDecoder(Surface surf, boolean first) {
         try {
             if (!VcamConfig.isSensorLand() || surf == null) return false;
+            if (first && previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
+            if (!first && previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
             PreviewRotator r = new PreviewRotator(surf,
                     video_path + "virtual.mp4", !VcamConfig.isPlaySound());
             r.start();
@@ -1473,7 +1494,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     return;
                 }
-                XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                Class<?> devCls = param.args[0].getClass();
+                if (!hookedCameraDeviceClasses.add(devCls)) {
+                    return;
+                }
+                XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
                         if (paramd.args[0] != null && !isModuleDisabled()) {
@@ -1516,7 +1541,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 });*/
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createCaptureSessionByOutputConfigurations", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    XposedHelpers.findAndHookMethod(devCls, "createCaptureSessionByOutputConfigurations", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
@@ -1534,7 +1559,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
 
 
-                    XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createConstrainedHighSpeedCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    XposedHelpers.findAndHookMethod(devCls, "createConstrainedHighSpeedCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
@@ -1550,7 +1575,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createReprocessableCaptureSession", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSession", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
@@ -1567,7 +1592,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createReprocessableCaptureSessionByConfigurations", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSessionByConfigurations", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);
@@ -1584,7 +1609,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    XposedHelpers.findAndHookMethod(param.args[0].getClass(), "createCaptureSession", SessionConfiguration.class, new XC_MethodHook() {
+                    XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", SessionConfiguration.class, new XC_MethodHook() {
                         @Override
                         protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
                             super.beforeHookedMethod(param);

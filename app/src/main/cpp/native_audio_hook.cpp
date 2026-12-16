@@ -6,6 +6,7 @@
 #include <string.h>
 #include <atomic>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <android/log.h>
@@ -42,12 +43,13 @@ static void tls_destructor(void *ptr) {
     auto *cache = static_cast<ThreadCache *>(ptr);
     if (g_jvm && cache->buf) {
         JNIEnv *env = nullptr;
+        // Only delete global ref if thread is still attached; never call DetachCurrentThread()
+        // inside a pthread TLS destructor (ART manages thread detachment during teardown).
         if (g_jvm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_OK && env) {
             env->DeleteGlobalRef(cache->buf);
         }
     }
     delete cache;
-    if (g_jvm) g_jvm->DetachCurrentThread();
 }
 
 static JNIEnv *get_jni_env() {
@@ -93,11 +95,12 @@ static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioSt
         cls = g_injector_cls;
         mid = g_pull_mid;
     }
-    if (!target_buf || num_frames <= 0 || !cls || !mid) return false;
+    if (!target_buf || num_frames <= 0 || num_frames > 48000 || !cls || !mid) return false;
+    if (cfg.channel_count <= 0 || cfg.channel_count > 8) return false;
 
     int bytes_per_sample = (cfg.format == 2) ? 4 : 2;
     int total_bytes = num_frames * cfg.channel_count * bytes_per_sample;
-    if (total_bytes <= 0) return false;
+    if (total_bytes <= 0 || total_bytes > 1024 * 1024) return false;
 
     JNIEnv *env = get_jni_env();
     if (!env) return false;
@@ -110,7 +113,10 @@ static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioSt
     if (cache->capacity < total_bytes) {
         if (cache->buf) env->DeleteGlobalRef(cache->buf);
         jbyteArray local = env->NewByteArray(total_bytes);
-        if (!local) return false;
+        if (!local) {
+            if (env->ExceptionCheck()) env->ExceptionClear();
+            return false;
+        }
         cache->buf = (jbyteArray)env->NewGlobalRef(local);
         env->DeleteLocalRef(local);
         cache->capacity = total_bytes;
@@ -126,6 +132,10 @@ static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioSt
     }
     if (ok) {
         env->GetByteArrayRegion(cache->buf, 0, total_bytes, reinterpret_cast<jbyte *>(target_buf));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
         return true;
     }
     return false;
@@ -191,7 +201,7 @@ static aaudio_data_callback_result_t proxy_aaudio_data_callback(
             }
         }
     }
-    if (inject) {
+    if (inject && audioData && numFrames > 0) {
         fill_virtual_pcm(audioData, numFrames, state.cfg, 1);
     }
     if (state.orig_cb) {
@@ -203,6 +213,7 @@ static aaudio_data_callback_result_t proxy_aaudio_data_callback(
 static void (*orig_setDataCallback)(AAudioStreamBuilder *, AAudioStream_dataCallback, void *) = nullptr;
 static void hook_setDataCallback(AAudioStreamBuilder *builder, AAudioStream_dataCallback cb, void *userData) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_setDataCallback) return;
     if (cb != nullptr) {
         {
             std::lock_guard<std::mutex> lock(g_aaudio_mtx);
@@ -221,6 +232,7 @@ static void hook_setDataCallback(AAudioStreamBuilder *builder, AAudioStream_data
 static aaudio_result_t (*orig_openStream)(AAudioStreamBuilder *, AAudioStream **) = nullptr;
 static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStream **stream) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_openStream) return AAUDIO_ERROR_UNAVAILABLE;
     resolve_aaudio_getters();
     aaudio_result_t res = orig_openStream(builder, stream);
     if (res == AAUDIO_OK && stream && *stream && fn_getDirection && fn_getSampleRate && fn_getChannelCount && fn_getFormat) {
@@ -251,8 +263,9 @@ static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStrea
 static aaudio_result_t (*orig_read)(AAudioStream *, void *, int32_t, int64_t) = nullptr;
 static aaudio_result_t hook_read(AAudioStream *stream, void *buffer, int32_t numFrames, int64_t timeoutNanoseconds) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_read) return AAUDIO_ERROR_UNAVAILABLE;
     aaudio_result_t framesRead = orig_read(stream, buffer, numFrames, timeoutNanoseconds);
-    if (framesRead > 0) {
+    if (framesRead > 0 && buffer) {
         AudioStreamCfg cfg;
         bool found = false;
         {
@@ -277,7 +290,7 @@ static aaudio_result_t hook_close(AAudioStream *stream) {
         std::lock_guard<std::mutex> lock(g_aaudio_mtx);
         g_aaudio_streams.erase(stream);
     }
-    return orig_close(stream);
+    return orig_close ? orig_close(stream) : AAUDIO_OK;
 }
 
 // ==================== 2. OpenSL ES Hooks (libOpenSLES.so) ====================
@@ -285,6 +298,7 @@ static aaudio_result_t hook_close(AAudioStream *stream) {
 struct SlesBuf {
     void *ptr = nullptr;
     SLuint32 size = 0;
+    uint64_t gen = 0;
 };
 
 struct SlesQueueState {
@@ -292,12 +306,14 @@ struct SlesQueueState {
     AudioStreamCfg cfg;
     slAndroidSimpleBufferQueueCallback orig_cb = nullptr;
     void *orig_ctx = nullptr;
+    std::mutex cb_mtx; // Serializes buffer overwrite/callback against Clear() and Destroy()
+    uint64_t gen = 1;
     std::deque<SlesBuf> pending;
 };
 
 static std::mutex g_sles_mtx;
 static std::unordered_map<SLObjectItf, AudioStreamCfg> g_sles_recorders;
-static std::unordered_map<SLAndroidSimpleBufferQueueItf, SlesQueueState> g_sles_queues;
+static std::unordered_map<SLAndroidSimpleBufferQueueItf, std::shared_ptr<SlesQueueState>> g_sles_queues;
 
 static SLInterfaceID g_iid_engine = nullptr;
 static SLInterfaceID g_iid_android_sbq = nullptr;
@@ -336,56 +352,71 @@ static void resolve_sles_iids() {
 }
 
 static void SLAPIENTRY proxy_sles_callback(SLAndroidSimpleBufferQueueItf caller, void * /*pContext*/) {
-    SlesBuf buf;
-    AudioStreamCfg cfg;
-    slAndroidSimpleBufferQueueCallback orig_cb = nullptr;
-    void *orig_ctx = nullptr;
-    bool has_buf = false;
-
+    std::shared_ptr<SlesQueueState> st;
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
         auto it = g_sles_queues.find(caller);
         if (it != g_sles_queues.end()) {
-            cfg = it->second.cfg;
-            orig_cb = it->second.orig_cb;
-            orig_ctx = it->second.orig_ctx;
-            if (!it->second.pending.empty()) {
-                buf = it->second.pending.front();
-                it->second.pending.pop_front();
-                has_buf = true;
-            }
+            st = it->second;
+        }
+    }
+    if (!st) return;
+
+    // Hold per-queue cb_mtx so Clear()/Destroy() cannot free buffer pointers mid-write
+    std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+    SlesBuf buf;
+    bool has_buf = false;
+    while (!st->pending.empty()) {
+        SlesBuf candidate = st->pending.front();
+        st->pending.pop_front();
+        if (candidate.gen == st->gen && candidate.ptr != nullptr && candidate.size > 0) {
+            buf = candidate;
+            has_buf = true;
+            break;
         }
     }
 
-    if (has_buf && buf.ptr && buf.size > 0) {
-        int bytes_per_frame = cfg.channel_count * ((cfg.format == 2) ? 4 : 2);
+    if (has_buf) {
+        int bytes_per_frame = st->cfg.channel_count * ((st->cfg.format == 2) ? 4 : 2);
         if (bytes_per_frame > 0) {
             int32_t frames = static_cast<int32_t>(buf.size / bytes_per_frame);
-            fill_virtual_pcm(buf.ptr, frames, cfg, 2);
+            fill_virtual_pcm(buf.ptr, frames, st->cfg, 2);
         }
     }
-    if (orig_cb) {
-        orig_cb(caller, orig_ctx);
+    if (st->orig_cb) {
+        st->orig_cb(caller, st->orig_ctx);
     }
 }
 
 static SLresult hook_sles_Enqueue(SLAndroidSimpleBufferQueueItf caller, const void *pBuffer, SLuint32 size) {
     SHADOWHOOK_STACK_SCOPE();
-    bool tracked = false;
+    if (!orig_sles_Enqueue) return SL_RESULT_INTERNAL_ERROR;
+
+    std::shared_ptr<SlesQueueState> st;
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
         auto it = g_sles_queues.find(caller);
         if (it != g_sles_queues.end()) {
-            it->second.pending.push_back({const_cast<void *>(pBuffer), size});
-            tracked = true;
+            st = it->second;
         }
     }
+
+    uint64_t cur_gen = 0;
+    if (st && pBuffer && size > 0) {
+        std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+        cur_gen = st->gen;
+        // Cap pending queue defensively to prevent unbounded growth if callbacks stop
+        if (st->pending.size() >= 32) {
+            st->pending.pop_front();
+        }
+        st->pending.push_back({const_cast<void *>(pBuffer), size, cur_gen});
+    }
+
     SLresult res = orig_sles_Enqueue(caller, pBuffer, size);
-    if (tracked && res != SL_RESULT_SUCCESS) {
-        std::lock_guard<std::mutex> lock(g_sles_mtx);
-        auto it = g_sles_queues.find(caller);
-        if (it != g_sles_queues.end() && !it->second.pending.empty()) {
-            it->second.pending.pop_back();
+    if (st && cur_gen != 0 && res != SL_RESULT_SUCCESS) {
+        std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+        if (!st->pending.empty() && st->pending.back().ptr == pBuffer && st->pending.back().gen == cur_gen) {
+            st->pending.pop_back();
         }
     }
     return res;
@@ -393,31 +424,46 @@ static SLresult hook_sles_Enqueue(SLAndroidSimpleBufferQueueItf caller, const vo
 
 static SLresult hook_sles_Clear(SLAndroidSimpleBufferQueueItf caller) {
     SHADOWHOOK_STACK_SCOPE();
+    std::shared_ptr<SlesQueueState> st;
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
         auto it = g_sles_queues.find(caller);
         if (it != g_sles_queues.end()) {
-            it->second.pending.clear();
+            st = it->second;
         }
     }
-    return orig_sles_Clear(caller);
+    if (st) {
+        std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+        st->gen++;
+        st->pending.clear();
+    }
+    return orig_sles_Clear ? orig_sles_Clear(caller) : SL_RESULT_SUCCESS;
 }
 
 static SLresult hook_sles_RegisterCallback(
     SLAndroidSimpleBufferQueueItf caller, slAndroidSimpleBufferQueueCallback callback, void *pContext) {
     SHADOWHOOK_STACK_SCOPE();
-    bool tracked = false;
+    if (!orig_sles_RegisterCallback) return SL_RESULT_INTERNAL_ERROR;
+
+    std::shared_ptr<SlesQueueState> st;
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
         auto it = g_sles_queues.find(caller);
         if (it != g_sles_queues.end()) {
-            it->second.orig_cb = callback;
-            it->second.orig_ctx = pContext;
-            tracked = true;
+            st = it->second;
         }
     }
-    if (tracked && callback != nullptr) {
-        return orig_sles_RegisterCallback(caller, proxy_sles_callback, (void *)caller);
+    if (st) {
+        {
+            std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+            st->orig_cb = callback;
+            st->orig_ctx = pContext;
+            st->gen++;
+            st->pending.clear();
+        }
+        if (callback != nullptr) {
+            return orig_sles_RegisterCallback(caller, proxy_sles_callback, (void *)caller);
+        }
     }
     return orig_sles_RegisterCallback(caller, callback, pContext);
 }
@@ -426,6 +472,7 @@ static SLresult hook_sles_CreateAudioRecorder(
     SLEngineItf self, SLObjectItf *pRecorder, SLDataSource *pAudioSrc, SLDataSink *pAudioSnk,
     SLuint32 numInterfaces, const SLInterfaceID *pInterfaceIds, const SLboolean *pInterfaceRequired) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_sles_CreateAudioRecorder) return SL_RESULT_INTERNAL_ERROR;
     SLresult res = orig_sles_CreateAudioRecorder(
         self, pRecorder, pAudioSrc, pAudioSnk, numInterfaces, pInterfaceIds, pInterfaceRequired);
     if (res == SL_RESULT_SUCCESS && pRecorder && *pRecorder) {
@@ -459,22 +506,33 @@ static SLresult hook_sles_CreateAudioRecorder(
 
 static void hook_sles_Destroy(SLObjectItf self) {
     SHADOWHOOK_STACK_SCOPE();
+    std::deque<std::shared_ptr<SlesQueueState>> owned_queues;
     {
         std::lock_guard<std::mutex> lock(g_sles_mtx);
         g_sles_recorders.erase(self);
         for (auto it = g_sles_queues.begin(); it != g_sles_queues.end(); ) {
-            if (it->second.owner == self) {
+            if (it->second && it->second->owner == self) {
+                owned_queues.push_back(it->second);
                 it = g_sles_queues.erase(it);
             } else {
                 ++it;
             }
         }
     }
-    orig_sles_Destroy(self);
+    for (auto &st : owned_queues) {
+        std::lock_guard<std::mutex> cb_lock(st->cb_mtx);
+        st->gen++;
+        st->pending.clear();
+        st->orig_cb = nullptr;
+    }
+    if (orig_sles_Destroy) {
+        orig_sles_Destroy(self);
+    }
 }
 
 static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid, void *pInterface) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_sles_GetInterface) return SL_RESULT_INTERNAL_ERROR;
     SLresult res = orig_sles_GetInterface(self, iid, pInterface);
     if (res != SL_RESULT_SUCCESS || !pInterface || !*(void **)pInterface) {
         return res;
@@ -506,13 +564,14 @@ static SLresult hook_sles_GetInterface(SLObjectItf self, const SLInterfaceID iid
                 {
                     std::lock_guard<std::mutex> lock(g_sles_mtx);
                     auto existing = g_sles_queues.find(bq);
-                    if (existing != g_sles_queues.end()) {
-                        existing->second.owner = self;
-                        existing->second.cfg = cfg;
+                    if (existing != g_sles_queues.end() && existing->second) {
+                        std::lock_guard<std::mutex> cb_lock(existing->second->cb_mtx);
+                        existing->second->owner = self;
+                        existing->second->cfg = cfg;
                     } else {
-                        SlesQueueState st;
-                        st.owner = self;
-                        st.cfg = cfg;
+                        auto st = std::make_shared<SlesQueueState>();
+                        st->owner = self;
+                        st->cfg = cfg;
                         g_sles_queues[bq] = st;
                     }
                 }
@@ -546,6 +605,7 @@ static SLresult hook_slCreateEngine(
     SLObjectItf *pEngine, SLuint32 numOptions, const SLEngineOption *pEngineOptions,
     SLuint32 numInterfaces, const SLInterfaceID *pInterfaceIds, const SLboolean *pInterfaceRequired) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_slCreateEngine) return SL_RESULT_INTERNAL_ERROR;
     SLresult res = orig_slCreateEngine(
         pEngine, numOptions, pEngineOptions, numInterfaces, pInterfaceIds, pInterfaceRequired);
     if (res == SL_RESULT_SUCCESS && pEngine && *pEngine && **pEngine) {
@@ -578,6 +638,7 @@ static pfn_ar_channelCount fn_ar_channelCount = nullptr;
 static ssize_t (*orig_audioclient_read)(void *, void *, size_t, bool) = nullptr;
 static ssize_t hook_audioclient_read(void *self, void *buffer, size_t userSize, bool blocking) {
     SHADOWHOOK_STACK_SCOPE();
+    if (!orig_audioclient_read) return -1;
     ssize_t ret = orig_audioclient_read(self, buffer, userSize, blocking);
     if (ret > 0 && buffer) {
         bool has_highlevel = false;
