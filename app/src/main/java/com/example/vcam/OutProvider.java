@@ -3,6 +3,7 @@ package com.example.vcam;
 import android.content.ContentProvider;
 import android.content.ContentValues;
 import android.content.Context;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.MatrixCursor;
@@ -56,6 +57,26 @@ public class OutProvider extends ContentProvider {
             b.putLong(KEY_SAVED_POS_US, sp.getLong(KEY_SAVED_POS_US, 0L));
             b.putBoolean("has_video", findMediaFile("virtual.mp4") != null);
             return b;
+        }
+        if ("setDisabled".equals(method)) {
+            boolean disabled = extras != null
+                    ? extras.getBoolean(KEY_DISABLED, false)
+                    : "true".equalsIgnoreCase(arg);
+            getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean(KEY_DISABLED, disabled)
+                    .commit();
+            try {
+                Intent i = new Intent(VcamConfig.ACTION_CONFIG_CHANGED);
+                i.setPackage("com.tencent.wemeet.app");
+                getContext().sendBroadcast(i);
+            } catch (Throwable ignored) {}
+            try {
+                getContext().sendBroadcast(new Intent(VcamConfig.ACTION_CONFIG_CHANGED));
+            } catch (Throwable ignored) {}
+            Bundle res = new Bundle();
+            res.putBoolean(KEY_DISABLED, disabled);
+            return res;
         }
         if ("saveProgress".equals(method)) {
             long posUs = 0L;

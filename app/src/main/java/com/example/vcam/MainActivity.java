@@ -430,9 +430,13 @@ public class MainActivity extends Activity {
                 float vol = previewMuted ? 0f : 1f;
                 previewPlayer.setVolume(vol, vol);
                 previewPlayer.setSurface(previewSurface);
+                int dur = previewPlayer.getDuration();
+                int cur = previewPlayer.getCurrentPosition();
                 if (pendingSeekMs > 0) {
                     previewPlayer.seekTo(pendingSeekMs);
                     pendingSeekMs = 0;
+                } else if (dur > 0 && cur >= dur - 200) {
+                    previewPlayer.seekTo(0);
                 }
                 previewPlayer.start();
                 setPreviewKeepScreenOn(true);
@@ -457,7 +461,7 @@ public class MainActivity extends Activity {
                     .build());
             mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             mp.setSurface(previewSurface);
-            mp.setLooping(true);
+            mp.setLooping(false);
             float vol = previewMuted ? 0f : 1f;
             mp.setVolume(vol, vol);
             mp.setDataSource(path);
@@ -490,6 +494,23 @@ public class MainActivity extends Activity {
                 preview_play_btn.setText("暂停");
                 uiHandler.removeCallbacks(previewProgressTicker);
                 uiHandler.post(previewProgressTicker);
+            });
+
+            mp.setOnCompletionListener(doneMp -> {
+                if (previewPlayer != doneMp) return;
+                setPreviewKeepScreenOn(false);
+                uiHandler.removeCallbacks(previewProgressTicker);
+                try {
+                    int dur = doneMp.getDuration();
+                    if (dur > 0) {
+                        preview_seekbar.setMax(dur);
+                        preview_seekbar.setProgress(dur);
+                        preview_time.setText(formatMs(dur) + "/" + formatMs(dur));
+                    }
+                } catch (Throwable ignored) {}
+                pendingSeekMs = 0;
+                if (preview_play_btn != null) preview_play_btn.setText("重播");
+                if (preview_play_overlay != null) preview_play_overlay.setVisibility(View.VISIBLE);
             });
 
             mp.setOnErrorListener((errMp, what, extra) -> {

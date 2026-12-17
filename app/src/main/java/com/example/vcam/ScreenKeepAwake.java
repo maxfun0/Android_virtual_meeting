@@ -1,36 +1,43 @@
 package com.example.vcam;
 
 import android.app.Activity;
+import android.app.KeyguardManager;
+import android.content.Context;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Prevents the screen from timing out and locking while virtual video is active
- * in the hooked target app (which would otherwise pause the Activity and close
- * the camera session).
- *
- * Uses WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON + DecorView.setKeepScreenOn(true),
- * requiring zero extra permissions and automatically restoring normal screen timeout
- * when the camera closes or "临时关闭模块" is enabled.
+ * Keeps the screen awake (FLAG_KEEP_SCREEN_ON) AND holds a CPU PARTIAL_WAKE_LOCK
+ * while virtual video is active, preventing both idle screen timeout and CPU sleep
+ * if the user accidentally locks the screen or switches Tencent Meeting to background.
+ * Also tracks foreground/screen-lock state so HookMain can distinguish accidental
+ * background/lock camera closures from deliberate user camera toggles.
  */
 public class ScreenKeepAwake {
 
     private static final int KEEP_FLAG = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
     private static final long WATCHDOG_MS = 2000L;
+    private static final long WAKELOCK_TIMEOUT_MS = 4L * 60L * 60L * 1000L; // 4h safety cap
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean hooksInstalled = new AtomicBoolean(false);
+    private static final Set<Integer> resumedActivities =
+            Collections.synchronizedSet(new HashSet<Integer>());
 
     private static volatile boolean videoActive = false;
     private static volatile WeakReference<Activity> currentActivityRef = null;
@@ -40,14 +47,19 @@ public class ScreenKeepAwake {
     private static volatile boolean appRequestedClear = false;
     private static volatile boolean clearingSelf = false;
 
+    private static final Object WAKELOCK_SYNC = new Object();
+    private static PowerManager.WakeLock partialWakeLock = null;
+
     private static final Runnable watchdog = new Runnable() {
         @Override
         public void run() {
             if (!videoActive || VcamConfig.isDisabled()) {
                 clearOnMainThread();
+                releasePartialWakeLock();
                 return;
             }
             applyOnMainThread();
+            ensurePartialWakeLock();
             MAIN.postDelayed(this, WATCHDOG_MS);
         }
     };
@@ -60,7 +72,31 @@ public class ScreenKeepAwake {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     if (param.thisObject instanceof Activity) {
-                        onActivityResumed((Activity) param.thisObject);
+                        Activity act = (Activity) param.thisObject;
+                        resumedActivities.add(System.identityHashCode(act));
+                        onActivityResumed(act);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onPause", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        resumedActivities.remove(System.identityHashCode(param.thisObject));
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onDestroy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        resumedActivities.remove(System.identityHashCode(param.thisObject));
                     }
                 }
             });
@@ -112,6 +148,29 @@ public class ScreenKeepAwake {
         } catch (Throwable ignored) {}
     }
 
+    /** Returns true if the target app is currently backgrounded OR the screen is off/locked. */
+    public static boolean isBackgroundOrLocked(Context ctx) {
+        if (resumedActivities.isEmpty()) {
+            return true;
+        }
+        Context c = ctx != null ? ctx : VcamConfig.getContext();
+        if (c != null) {
+            try {
+                PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isInteractive()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+            try {
+                KeyguardManager km = (KeyguardManager) c.getSystemService(Context.KEYGUARD_SERVICE);
+                if (km != null && km.isKeyguardLocked()) {
+                    return true;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
+    }
+
     private static void onActivityResumed(Activity activity) {
         if (activity == null) return;
         currentActivityRef = new WeakReference<>(activity);
@@ -123,6 +182,7 @@ public class ScreenKeepAwake {
     public static void onVideoStarted() {
         if (VcamConfig.isDisabled()) return;
         videoActive = true;
+        ensurePartialWakeLock();
         MAIN.removeCallbacks(watchdog);
         MAIN.post(() -> {
             applyOnMainThread();
@@ -135,7 +195,36 @@ public class ScreenKeepAwake {
     public static void onVideoStopped() {
         videoActive = false;
         MAIN.removeCallbacks(watchdog);
+        releasePartialWakeLock();
         MAIN.post(ScreenKeepAwake::clearOnMainThread);
+    }
+
+    private static void ensurePartialWakeLock() {
+        synchronized (WAKELOCK_SYNC) {
+            try {
+                if (partialWakeLock == null) {
+                    Context ctx = VcamConfig.getContext();
+                    if (ctx == null) return;
+                    PowerManager pm = (PowerManager) ctx.getSystemService(Context.POWER_SERVICE);
+                    if (pm == null) return;
+                    partialWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "vcam:meeting_keepalive");
+                    partialWakeLock.setReferenceCounted(false);
+                }
+                if (!partialWakeLock.isHeld()) {
+                    partialWakeLock.acquire(WAKELOCK_TIMEOUT_MS);
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private static void releasePartialWakeLock() {
+        synchronized (WAKELOCK_SYNC) {
+            try {
+                if (partialWakeLock != null && partialWakeLock.isHeld()) {
+                    partialWakeLock.release();
+                }
+            } catch (Throwable ignored) {}
+        }
     }
 
     private static boolean shouldProtectWindow(Object winObj) {
@@ -223,7 +312,6 @@ public class ScreenKeepAwake {
         if (a != null && !a.isFinishing() && !a.isDestroyed()) {
             return a;
         }
-        // Fallback: inspect ActivityThread.mActivities for a resumed foreground Activity
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             Object at = XposedHelpers.callStaticMethod(atCls, "currentActivityThread");

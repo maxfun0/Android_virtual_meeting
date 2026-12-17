@@ -114,7 +114,12 @@ public class LocalSoundPlayer {
             if (player != null && sourceKey.equals(activeSourceKey)) {
                 try {
                     player.setVolume(1.0f, 1.0f);
-                    if (prepared && !player.isPlaying()) {
+                    if (prepared && !player.isPlaying() && !MediaSyncClock.isPlaybackCompleted()) {
+                        long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+                        int durMs = player.getDuration();
+                        if (durMs > 0 && syncMs < durMs) {
+                            player.seekTo((int) Math.max(0L, syncMs));
+                        }
                         player.start();
                     }
                 } catch (Throwable ignored) {
@@ -132,7 +137,7 @@ public class LocalSoundPlayer {
                         .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                         .build());
                 mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
-                mp.setLooping(true);
+                mp.setLooping(false);
                 mp.setVolume(1.0f, 1.0f);
 
                 if (localPath != null) {
@@ -165,12 +170,25 @@ public class LocalSoundPlayer {
                             readyMp.setVolume(1.0f, 1.0f);
                             long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
                             int durMs = readyMp.getDuration();
+                            if (durMs > 0) {
+                                MediaSyncClock.setDurationUs(durMs * 1000L);
+                            }
                             if (syncMs > 100 && durMs > 0 && syncMs < durMs) {
                                 readyMp.seekTo((int) syncMs);
                             }
                             readyMp.start();
                         } catch (Throwable t) {
                             Log.w(TAG, "start failed: " + t);
+                        }
+                    }
+                });
+
+                mp.setOnCompletionListener(doneMp -> {
+                    synchronized (LOCK) {
+                        if (player == doneMp) {
+                            if (MediaSyncClock.getRecentVideoPtsUs() < 0L) {
+                                MediaSyncClock.onPlaybackCompleted();
+                            }
                         }
                     }
                 });

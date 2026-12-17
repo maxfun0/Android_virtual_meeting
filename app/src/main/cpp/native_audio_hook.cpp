@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <vector>
 #include <android/log.h>
 #include <aaudio/AAudio.h>
 #include <SLES/OpenSLES.h>
@@ -30,8 +31,10 @@ static std::mutex g_jni_mtx;
 static jclass g_injector_cls = nullptr;
 static jmethodID g_pull_mid = nullptr;
 static jmethodID g_log_mid = nullptr;
+static std::vector<jbyteArray> g_retired_refs;
 static pthread_key_t g_tls_key;
 static std::atomic<bool> g_hooks_installed{false};
+static std::atomic<bool> g_mic_active{false};
 
 struct ThreadCache {
     jbyteArray buf = nullptr;
@@ -43,13 +46,31 @@ static void tls_destructor(void *ptr) {
     auto *cache = static_cast<ThreadCache *>(ptr);
     if (g_jvm && cache->buf) {
         JNIEnv *env = nullptr;
-        // Only delete global ref if thread is still attached; never call DetachCurrentThread()
-        // inside a pthread TLS destructor (ART manages thread detachment during teardown).
+        // Only delete directly if thread is still attached; never call DetachCurrentThread()
+        // inside a pthread TLS destructor. If ART already detached this thread, queue the
+        // GlobalRef for cleanup on the next active JNI call so it never leaks.
         if (g_jvm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_OK && env) {
             env->DeleteGlobalRef(cache->buf);
+        } else {
+            std::lock_guard<std::mutex> lock(g_jni_mtx);
+            g_retired_refs.push_back(cache->buf);
         }
     }
     delete cache;
+}
+
+static void drain_retired_refs(JNIEnv *env) {
+    if (!env) return;
+    std::vector<jbyteArray> to_free;
+    {
+        std::lock_guard<std::mutex> lock(g_jni_mtx);
+        if (!g_retired_refs.empty()) {
+            to_free.swap(g_retired_refs);
+        }
+    }
+    for (jbyteArray ref : to_free) {
+        if (ref) env->DeleteGlobalRef(ref);
+    }
 }
 
 static JNIEnv *get_jni_env() {
@@ -79,6 +100,7 @@ static void log_both(const char *fmt, ...) {
     if (!cls || !log_mid) return;
     JNIEnv *env = get_jni_env();
     if (!env) return;
+    drain_retired_refs(env);
     jstring jmsg = env->NewStringUTF(msg);
     if (jmsg) {
         env->CallStaticVoidMethod(cls, log_mid, jmsg);
@@ -88,6 +110,9 @@ static void log_both(const char *fmt, ...) {
 }
 
 static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioStreamCfg &cfg, int32_t source) {
+    // Fast-path atomic gate: zero JNI crossings and zero thread attaches when mic injection is OFF
+    if (!g_mic_active.load(std::memory_order_acquire)) return false;
+
     jclass cls = nullptr;
     jmethodID mid = nullptr;
     {
@@ -104,6 +129,7 @@ static bool fill_virtual_pcm(void *target_buf, int32_t num_frames, const AudioSt
 
     JNIEnv *env = get_jni_env();
     if (!env) return false;
+    drain_retired_refs(env);
 
     auto *cache = static_cast<ThreadCache *>(pthread_getspecific(g_tls_key));
     if (!cache) {
@@ -160,6 +186,7 @@ struct AAudioBuilderCb {
 
 struct AAudioStreamState {
     AudioStreamCfg cfg;
+    bool is_input = false;
     AAudioStream_dataCallback orig_cb = nullptr;
     void *orig_user_data = nullptr;
 };
@@ -188,7 +215,7 @@ static aaudio_data_callback_result_t proxy_aaudio_data_callback(
         auto it = g_aaudio_streams.find(stream);
         if (it != g_aaudio_streams.end()) {
             state = it->second;
-            inject = true;
+            inject = state.is_input;
         } else if (fn_getSampleRate && fn_getChannelCount && fn_getFormat && fn_getDirection) {
             auto bit = g_aaudio_builders.find(reinterpret_cast<AAudioStreamBuilder *>(userData));
             if (bit != g_aaudio_builders.end()) {
@@ -197,7 +224,8 @@ static aaudio_data_callback_result_t proxy_aaudio_data_callback(
                 state.cfg.format = (fn_getFormat(stream) == AAUDIO_FORMAT_PCM_FLOAT) ? 2 : 1;
                 state.orig_cb = bit->second.orig_cb;
                 state.orig_user_data = bit->second.orig_user_data;
-                inject = (fn_getDirection(stream) == AAUDIO_DIRECTION_INPUT);
+                state.is_input = (fn_getDirection(stream) == AAUDIO_DIRECTION_INPUT);
+                inject = state.is_input;
             }
         }
     }
@@ -229,6 +257,16 @@ static void hook_setDataCallback(AAudioStreamBuilder *builder, AAudioStream_data
     }
 }
 
+static aaudio_result_t (*orig_deleteBuilder)(AAudioStreamBuilder *) = nullptr;
+static aaudio_result_t hook_deleteBuilder(AAudioStreamBuilder *builder) {
+    SHADOWHOOK_STACK_SCOPE();
+    {
+        std::lock_guard<std::mutex> lock(g_aaudio_mtx);
+        g_aaudio_builders.erase(builder);
+    }
+    return orig_deleteBuilder ? orig_deleteBuilder(builder) : AAUDIO_OK;
+}
+
 static aaudio_result_t (*orig_openStream)(AAudioStreamBuilder *, AAudioStream **) = nullptr;
 static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStream **stream) {
     SHADOWHOOK_STACK_SCOPE();
@@ -237,25 +275,32 @@ static aaudio_result_t hook_openStream(AAudioStreamBuilder *builder, AAudioStrea
     aaudio_result_t res = orig_openStream(builder, stream);
     if (res == AAUDIO_OK && stream && *stream && fn_getDirection && fn_getSampleRate && fn_getChannelCount && fn_getFormat) {
         aaudio_direction_t dir = fn_getDirection(*stream);
-        if (dir == AAUDIO_DIRECTION_INPUT) {
-            AAudioStreamState state;
-            state.cfg.sample_rate = fn_getSampleRate(*stream);
-            state.cfg.channel_count = fn_getChannelCount(*stream);
-            state.cfg.format = (fn_getFormat(*stream) == AAUDIO_FORMAT_PCM_FLOAT) ? 2 : 1;
-            {
-                std::lock_guard<std::mutex> lock(g_aaudio_mtx);
-                auto bit = g_aaudio_builders.find(builder);
-                if (bit != g_aaudio_builders.end()) {
-                    state.orig_cb = bit->second.orig_cb;
-                    state.orig_user_data = bit->second.orig_user_data;
-                }
+        bool is_input = (dir == AAUDIO_DIRECTION_INPUT);
+        AAudioStreamState state;
+        state.is_input = is_input;
+        state.cfg.sample_rate = fn_getSampleRate(*stream);
+        state.cfg.channel_count = fn_getChannelCount(*stream);
+        state.cfg.format = (fn_getFormat(*stream) == AAUDIO_FORMAT_PCM_FLOAT) ? 2 : 1;
+
+        bool has_cb = false;
+        {
+            std::lock_guard<std::mutex> lock(g_aaudio_mtx);
+            auto bit = g_aaudio_builders.find(builder);
+            if (bit != g_aaudio_builders.end()) {
+                state.orig_cb = bit->second.orig_cb;
+                state.orig_user_data = bit->second.orig_user_data;
+                has_cb = (state.orig_cb != nullptr);
+            }
+            // Track both INPUT streams and OUTPUT streams that registered a data callback,
+            // so proxy_aaudio_data_callback ALWAYS forwards OUTPUT callbacks intact.
+            if (is_input || has_cb) {
                 g_aaudio_streams[*stream] = state;
             }
+        }
+        if (is_input) {
             log_both("AAudio INPUT opened: %dHz ch=%d fmt=%d",
                      state.cfg.sample_rate, state.cfg.channel_count, state.cfg.format);
         }
-        std::lock_guard<std::mutex> lock(g_aaudio_mtx);
-        g_aaudio_builders.erase(builder);
     }
     return res;
 }
@@ -271,7 +316,7 @@ static aaudio_result_t hook_read(AAudioStream *stream, void *buffer, int32_t num
         {
             std::lock_guard<std::mutex> lock(g_aaudio_mtx);
             auto it = g_aaudio_streams.find(stream);
-            if (it != g_aaudio_streams.end()) {
+            if (it != g_aaudio_streams.end() && it->second.is_input) {
                 cfg = it->second.cfg;
                 found = true;
             }
@@ -286,11 +331,13 @@ static aaudio_result_t hook_read(AAudioStream *stream, void *buffer, int32_t num
 static aaudio_result_t (*orig_close)(AAudioStream *) = nullptr;
 static aaudio_result_t hook_close(AAudioStream *stream) {
     SHADOWHOOK_STACK_SCOPE();
+    // Call orig_close FIRST so libaaudio stops and joins the callback thread before erasing state
+    aaudio_result_t res = orig_close ? orig_close(stream) : AAUDIO_OK;
     {
         std::lock_guard<std::mutex> lock(g_aaudio_mtx);
         g_aaudio_streams.erase(stream);
     }
-    return orig_close ? orig_close(stream) : AAUDIO_OK;
+    return res;
 }
 
 // ==================== 2. OpenSL ES Hooks (libOpenSLES.so) ====================
@@ -652,11 +699,16 @@ static ssize_t hook_audioclient_read(void *self, void *buffer, size_t userSize, 
     SHADOWHOOK_STACK_SCOPE();
     if (!orig_audioclient_read) return -1;
     ssize_t ret = orig_audioclient_read(self, buffer, userSize, blocking);
-    if (ret > 0 && buffer) {
+    if (ret > 0 && buffer && g_mic_active.load(std::memory_order_acquire)) {
         bool has_highlevel = false;
         {
             std::lock_guard<std::mutex> l1(g_aaudio_mtx);
-            has_highlevel = !g_aaudio_streams.empty();
+            for (const auto &kv : g_aaudio_streams) {
+                if (kv.second.is_input) {
+                    has_highlevel = true;
+                    break;
+                }
+            }
         }
         if (!has_highlevel) {
             std::lock_guard<std::mutex> l2(g_sles_mtx);
@@ -706,6 +758,8 @@ static void install_native_hooks_once() {
 
     const char *r_cb   = hook_sym_logged("libaaudio.so", "AAudioStreamBuilder_setDataCallback",
                                          (void *)hook_setDataCallback, (void **)&orig_setDataCallback);
+    const char *r_del  = hook_sym_logged("libaaudio.so", "AAudioStreamBuilder_delete",
+                                         (void *)hook_deleteBuilder, (void **)&orig_deleteBuilder);
     const char *r_open = hook_sym_logged("libaaudio.so", "AAudioStreamBuilder_openStream",
                                          (void *)hook_openStream, (void **)&orig_openStream);
     const char *r_read = hook_sym_logged("libaaudio.so", "AAudioStream_read",
@@ -717,8 +771,8 @@ static void install_native_hooks_once() {
     const char *r_ac   = hook_sym_logged("libaudioclient.so", "_ZN7android11AudioRecord4readEPvmb",
                                          (void *)hook_audioclient_read, (void **)&orig_audioclient_read);
 
-    log_both("shadowhook init=%d | aaudio(cb=%s open=%s read=%s close=%s) | sles=%s | audioclient=%s",
-             init_rc, r_cb, r_open, r_read, r_cls, r_sles, r_ac);
+    log_both("shadowhook init=%d | aaudio(cb=%s del=%s open=%s read=%s close=%s) | sles=%s | audioclient=%s",
+             init_rc, r_cb, r_del, r_open, r_read, r_cls, r_sles, r_ac);
 }
 
 static void cache_jni_methods(JNIEnv *env, jclass clazz) {
@@ -736,6 +790,11 @@ extern "C" JNIEXPORT void JNICALL
 Java_com_example_vcam_AudioInjector_nativeInit(JNIEnv *env, jclass clazz) {
     cache_jni_methods(env, clazz);
     install_native_hooks_once();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_example_vcam_AudioInjector_nativeSetMicActive(JNIEnv *, jclass, jboolean active) {
+    g_mic_active.store(active == JNI_TRUE, std::memory_order_release);
 }
 
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *) {

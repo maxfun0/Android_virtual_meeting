@@ -8,6 +8,7 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
+import android.media.MediaMetadataRetriever;
 import android.os.SystemClock;
 import android.view.Surface;
 
@@ -113,6 +114,20 @@ public class VideoToFrames implements Runnable {
             String mime = mediaFormat.getString(MediaFormat.KEY_MIME);
             long durationUs = mediaFormat.containsKey(MediaFormat.KEY_DURATION)
                     ? mediaFormat.getLong(MediaFormat.KEY_DURATION) : 0L;
+            if (durationUs <= 0L) {
+                MediaMetadataRetriever mmr = new MediaMetadataRetriever();
+                try {
+                    mmr.setDataSource(videoFilePath);
+                    String d = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    if (d != null) durationUs = Long.parseLong(d) * 1000L;
+                } catch (Throwable ignored) {
+                } finally {
+                    try { mmr.release(); } catch (Throwable ignored) {}
+                }
+            }
+            if (durationUs > 0L) {
+                MediaSyncClock.setDurationUs(durationUs);
+            }
 
             if (rotationDegrees != 0) {
                 mediaFormat.setInteger(MediaFormat.KEY_ROTATION, rotationDegrees);
@@ -133,6 +148,7 @@ public class VideoToFrames implements Runnable {
             }
             try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
             try { if (extractor != null) { extractor.release(); } } catch (Throwable ignored) {}
+            try { HookMain.onVideoDecoderExited(this); } catch (Throwable ignored) {}
         }
     }
 
@@ -311,23 +327,16 @@ public class VideoToFrames implements Runnable {
                 if (callback != null) {
                     callback.onFinishDecode();
                 }
-                // If audio master is finishing trailing ms before loop wrap, wait briefly to wrap together
-                if (MediaSyncClock.isAudioActive() && MediaSyncClock.getAudioEpoch() == myAudioEpoch) {
-                    long waitStart = SystemClock.elapsedRealtime();
-                    while (!stopDecode
-                            && MediaSyncClock.isAudioActive()
-                            && MediaSyncClock.getAudioEpoch() == myAudioEpoch
-                            && (SystemClock.elapsedRealtime() - waitStart) < 400) {
-                        try { Thread.sleep(10); } catch (InterruptedException e) { break; }
+                MediaSyncClock.onPlaybackCompleted();
+                // Do NOT loop: hold on the final frame until camera stops or module disables.
+                while (!stopDecode) {
+                    try {
+                        Thread.sleep(200);
+                    } catch (InterruptedException e) {
+                        break;
                     }
-                    myAudioEpoch = MediaSyncClock.getAudioEpoch();
                 }
-                extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
-                decoder.flush();
-                sawInputEOS = false;
-                sawOutputEOS = false;
-                hasBaseTime = false;
-                catchUpTargetUs = -1L;
+                break;
             }
         }
     }

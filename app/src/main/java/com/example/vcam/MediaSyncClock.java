@@ -3,11 +3,8 @@ package com.example.vcam;
 import android.os.SystemClock;
 
 /**
- * Shared monotonic A/V synchronization clock and progress memory within the hooked process.
- *
- * - Supports both "从头播放" (restart from 0 on camera open) and "继续上次进度播放"
- *   (resume from saved in-memory / cross-process progress on camera open).
- * - When AudioInjector is active, audio is the master clock (AV_SYNC_AUDIO_MASTER).
+ * Shared monotonic A/V synchronization clock, total/remaining duration tracker,
+ * and progress memory within the hooked process.
  */
 public class MediaSyncClock {
 
@@ -23,16 +20,92 @@ public class MediaSyncClock {
 
     private static long videoPtsUs = 0;
     private static long videoUpdateNs = 0;
-    private static long videoDurationUs = 0;
+    private static long mediaDurationUs = 0;
+    private static boolean playbackCompleted = false;
 
     // Remembered playback position for resume-on-reopen
     private static long savedPositionUs = 0L;
     private static boolean hasInMemorySaved = false;
+    private static boolean interruptedByBackgroundOrLock = false;
+    private static long interruptTimeMs = 0L;
+    private static final long INTERRUPT_RESUME_WINDOW_MS = 10 * 60 * 1000L;
+
+    public static void setDurationUs(long durationUs) {
+        if (durationUs <= 0L) return;
+        synchronized (LOCK) {
+            if (durationUs > mediaDurationUs || mediaDurationUs <= 0L) {
+                mediaDurationUs = durationUs;
+            }
+        }
+    }
+
+    public static long getDurationUs() {
+        synchronized (LOCK) {
+            return mediaDurationUs;
+        }
+    }
+
+    public static void onPlaybackCompleted() {
+        synchronized (LOCK) {
+            playbackCompleted = true;
+            audioActive = false;
+            if (mediaDurationUs > 0L) {
+                videoPtsUs = mediaDurationUs;
+                videoUpdateNs = SystemClock.elapsedRealtimeNanos();
+            }
+            // Reset persisted progress to 0 so reopening camera starts fresh instead of stuck at EOF
+            savedPositionUs = 0L;
+            hasInMemorySaved = true;
+        }
+        VcamConfig.saveProgressAsync(0L, true);
+        PlaybackOverlay.onPlaybackCompleted();
+    }
+
+    public static void clearPlaybackCompleted() {
+        synchronized (LOCK) {
+            playbackCompleted = false;
+        }
+    }
+
+    public static void markBackgroundInterrupted() {
+        saveCurrentProgressNow();
+        synchronized (LOCK) {
+            if (!playbackCompleted) {
+                interruptedByBackgroundOrLock = true;
+                interruptTimeMs = SystemClock.elapsedRealtime();
+            }
+        }
+    }
+
+    public static void clearBackgroundInterrupted() {
+        synchronized (LOCK) {
+            interruptedByBackgroundOrLock = false;
+            interruptTimeMs = 0L;
+        }
+    }
+
+    public static boolean consumeBackgroundInterrupted() {
+        synchronized (LOCK) {
+            boolean valid = interruptedByBackgroundOrLock
+                    && !playbackCompleted
+                    && (SystemClock.elapsedRealtime() - interruptTimeMs) <= INTERRUPT_RESUME_WINDOW_MS;
+            interruptedByBackgroundOrLock = false;
+            interruptTimeMs = 0L;
+            return valid;
+        }
+    }
+
+    public static boolean isPlaybackCompleted() {
+        synchronized (LOCK) {
+            return playbackCompleted;
+        }
+    }
 
     public static void onAudioPlayed(long mediaPtsUs, int epoch) {
         long now = SystemClock.elapsedRealtimeNanos();
         long pts = Math.max(0L, mediaPtsUs);
         synchronized (LOCK) {
+            playbackCompleted = false;
             audioActive = true;
             audioPtsUs = pts;
             audioUpdateNs = now;
@@ -45,9 +118,11 @@ public class MediaSyncClock {
 
     public static void onAudioStopped() {
         long toSave;
+        boolean completed;
         synchronized (LOCK) {
             audioActive = false;
-            toSave = savedPositionUs;
+            completed = playbackCompleted;
+            toSave = completed ? 0L : savedPositionUs;
         }
         if (toSave > 0L) {
             VcamConfig.saveProgressAsync(toSave, true);
@@ -91,13 +166,13 @@ public class MediaSyncClock {
         long now = SystemClock.elapsedRealtimeNanos();
         long pts = Math.max(0L, ptsUs);
         synchronized (LOCK) {
+            playbackCompleted = false;
             videoPtsUs = pts;
             videoUpdateNs = now;
-            if (durationUs > 0) {
-                videoDurationUs = durationUs;
+            if (durationUs > 0L) {
+                mediaDurationUs = durationUs;
             }
-            // Wrap near-EOF back to 0 so resuming never lands at the very end
-            if (videoDurationUs > 500_000L && pts >= videoDurationUs - 300_000L) {
+            if (mediaDurationUs > 500_000L && pts >= mediaDurationUs - 300_000L) {
                 savedPositionUs = 0L;
             } else {
                 savedPositionUs = pts;
@@ -111,7 +186,7 @@ public class MediaSyncClock {
     public static void saveProgressNow(long ptsUs) {
         long pts = Math.max(0L, ptsUs);
         synchronized (LOCK) {
-            if (videoDurationUs > 500_000L && pts >= videoDurationUs - 300_000L) {
+            if (playbackCompleted || (mediaDurationUs > 500_000L && pts >= mediaDurationUs - 300_000L)) {
                 pts = 0L;
             }
             savedPositionUs = pts;
@@ -121,16 +196,21 @@ public class MediaSyncClock {
     }
 
     public static void saveCurrentProgressNow() {
+        if (isPlaybackCompleted()) {
+            saveProgressNow(0L);
+            return;
+        }
         long cur = getCurrentPositionUs();
         if (cur > 0L) {
             saveProgressNow(cur);
         }
     }
 
-    /** Reset playback anchor to 0 (used when "从头播放" starts a new camera session or material changes). */
+    /** Reset playback anchor to 0 (used when "从头播放" starts a new camera session). */
     public static void resetToStart() {
         long now = SystemClock.elapsedRealtimeNanos();
         synchronized (LOCK) {
+            playbackCompleted = false;
             videoPtsUs = 0L;
             videoUpdateNs = now;
             if (audioActive) {
@@ -144,20 +224,25 @@ public class MediaSyncClock {
     /** Clear persisted progress (e.g., when a new virtual.mp4 is synced). */
     public static void resetSavedProgress() {
         synchronized (LOCK) {
+            playbackCompleted = false;
             savedPositionUs = 0L;
             hasInMemorySaved = true;
             videoPtsUs = 0L;
             videoUpdateNs = 0L;
-            videoDurationUs = 0L;
+            mediaDurationUs = 0L;
         }
         VcamConfig.saveProgressAsync(0L, true);
     }
 
     /**
-     * Best resume timestamp in microseconds when "继续上次进度播放" is ON:
-     * live audio master (if running) > live local sound > in-memory saved > persisted SharedPreferences.
+     * Best resume timestamp in microseconds when "继续上次进度播放" is ON.
      */
     public static long getResumeStartUs() {
+        synchronized (LOCK) {
+            if (playbackCompleted) {
+                return 0L;
+            }
+        }
         long a = getAudioMasterPtsUs();
         if (a > 0L) return a;
         long ls = LocalSoundPlayer.getCurrentPositionUs();
@@ -175,6 +260,7 @@ public class MediaSyncClock {
         long now = SystemClock.elapsedRealtimeNanos();
         long pts = Math.max(0L, posUs);
         synchronized (LOCK) {
+            playbackCompleted = false;
             videoPtsUs = pts;
             videoUpdateNs = now;
             savedPositionUs = pts;
@@ -187,11 +273,12 @@ public class MediaSyncClock {
         long now = SystemClock.elapsedRealtimeNanos();
         synchronized (LOCK) {
             if (videoUpdateNs == 0) return -1L;
+            if (playbackCompleted) return mediaDurationUs > 0L ? mediaDurationUs : videoPtsUs;
             long deltaNs = now - videoUpdateNs;
             if (deltaNs > VIDEO_STALE_NS) return -1L;
             long pos = videoPtsUs + Math.max(0L, deltaNs / 1000L);
-            if (videoDurationUs > 0 && pos >= videoDurationUs) {
-                pos = pos % videoDurationUs;
+            if (mediaDurationUs > 0L && pos > mediaDurationUs) {
+                pos = mediaDurationUs;
             }
             return pos;
         }
@@ -199,6 +286,11 @@ public class MediaSyncClock {
 
     /** Best current playback position (mic audio master > local speaker player > video > saved). */
     public static long getCurrentPositionUs() {
+        synchronized (LOCK) {
+            if (playbackCompleted && mediaDurationUs > 0L) {
+                return mediaDurationUs;
+            }
+        }
         long a = getAudioMasterPtsUs();
         if (a >= 0) return a;
         long localSound = LocalSoundPlayer.getCurrentPositionUs();
@@ -209,5 +301,16 @@ public class MediaSyncClock {
             if (hasInMemorySaved) return Math.max(0L, savedPositionUs);
         }
         return Math.max(0L, VcamConfig.getSavedProgressUs());
+    }
+
+    /** Remaining playback duration in microseconds. */
+    public static long getRemainingUs() {
+        synchronized (LOCK) {
+            if (playbackCompleted) return 0L;
+        }
+        long dur = getDurationUs();
+        if (dur <= 0L) return 0L;
+        long cur = getCurrentPositionUs();
+        return Math.max(0L, dur - cur);
     }
 }

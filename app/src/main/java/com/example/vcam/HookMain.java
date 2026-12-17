@@ -137,17 +137,35 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
     private static final java.util.Set<Class<?>> hookedSessionCallbackClasses =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+    private static final java.util.Set<Class<?>> hookedStateCallbackClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+    private static final java.util.Set<Class<?>> hookedPreviewCallbackClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+    private static final java.util.Set<Surface> knownImageReaderSurfaces =
+            java.util.Collections.synchronizedSet(
+                    java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Surface, Boolean>()));
+    private static final Object CAMERA2_PLAY_LOCK = new Object();
+    private static final Object VIRTUAL_SURFACE_LOCK = new Object();
+    private static final Object SENSOR_WRAP_LOCK = new Object();
+    private static final Map<android.hardware.SensorEventListener, android.hardware.SensorEventListener>
+            sensorListenerWrappers = new java.util.IdentityHashMap<>();
+    private static final Map<android.hardware.SensorEventListener, java.util.Set<android.hardware.Sensor>>
+            sensorListenerSensors = new java.util.IdentityHashMap<>();
+    private static volatile HookMain instanceRef = null;
     private static volatile CameraDevice activeCameraDevice = null;
+    private static volatile long lastOpenCameraMs = 0L;
     private static volatile boolean videoSessionPrepared = false;
     private static volatile long currentSessionStartUs = 0L;
     public Context toast_content;
 
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
+        instanceRef = this;
         // Mic injection: feed virtual.mp4 audio into AudioRecord.read()
         // Controlled via VcamConfig (OutProvider -> SharedPreferences), no .jpg flags.
         if (!BuildConfig.APPLICATION_ID.equals(lpparam.packageName)) {
             AudioInjector.loadNativeOnce(modulePath, lpparam.packageName);
             ScreenKeepAwake.installHooks(lpparam.classLoader);
+            PlaybackOverlay.installHooks(lpparam.classLoader);
         }
         hookAudioRecord(lpparam.classLoader);
 
@@ -197,19 +215,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 if (param.args[1] == null) {
                     return;
                 }
-                if (param.args[1].equals(c2_state_cb)) {
-                    return;
-                }
+                lastOpenCameraMs = System.currentTimeMillis();
                 c2_state_cb = (CameraDevice.StateCallback) param.args[1];
                 c2_state_callback = param.args[1].getClass();
-                if (VcamConfig.isDisabled()) {
-                    return;
-                }
-                File file = new File(video_path + "virtual.mp4");
-                if (!file.exists()) {
-                    return;
-                }
-                
                 is_first_hook_build = true;
                 process_camera2_init(c2_state_callback);
             }
@@ -223,19 +231,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     if (param.args[2] == null) {
                         return;
                     }
-                    if (param.args[2].equals(c2_state_cb)) {
-                        return;
-                    }
+                    lastOpenCameraMs = System.currentTimeMillis();
                     c2_state_cb = (CameraDevice.StateCallback) param.args[2];
-                    if (VcamConfig.isDisabled()) {
-                        return;
-                    }
-                    File file = new File(video_path + "virtual.mp4");
-                    if (!file.exists()) {
-                        return;
-                    }
                     c2_state_callback = param.args[2].getClass();
-                    
                     is_first_hook_build = true;
                     process_camera2_init(c2_state_callback);
                 }
@@ -335,15 +333,20 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         }
                         //权限判断完毕
                         if (auth_statue < 1 || force_private) {
-                            File shown_file = new File(toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/");
-                            if ((!shown_file.isDirectory()) && shown_file.exists()) {
-                                shown_file.delete();
-                            }
-                            if (!shown_file.exists()) {
-                                shown_file.mkdir();
-                            }
-
-                            video_path = toast_content.getExternalFilesDir(null).getAbsolutePath() + "/Camera1/";
+                            try {
+                                File baseDir = toast_content.getExternalFilesDir(null);
+                                if (baseDir == null) baseDir = toast_content.getFilesDir();
+                                if (baseDir != null) {
+                                    File shown_file = new File(baseDir, "Camera1");
+                                    if ((!shown_file.isDirectory()) && shown_file.exists()) {
+                                        shown_file.delete();
+                                    }
+                                    if (!shown_file.exists()) {
+                                        shown_file.mkdirs();
+                                    }
+                                    video_path = shown_file.getAbsolutePath() + "/";
+                                }
+                            } catch (Throwable ignored) {}
                         }else {
                             video_path = Environment.getExternalStorageDirectory().getPath() + "/DCIM/Camera1/";
                         }
@@ -396,22 +399,20 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 final long c1StartUs = prepareVideoSessionStart();
                 LocalSoundPlayer.onVideoStarted();
                 ScreenKeepAwake.onVideoStarted();
+                PlaybackOverlay.onVideoStarted();
                 start_preview_camera = (Camera) param.thisObject;
                 if (ori_holder != null) {
 
-                    if (mplayer1 == null) {
-                        mplayer1 = new MediaPlayer();
-                    } else {
-                        mplayer1.release();
-                        mplayer1 = null;
-                        mplayer1 = new MediaPlayer();
-                    }
-                    if (!ori_holder.getSurface().isValid() || ori_holder == null) {
+                    if (ori_holder.getSurface() == null || !ori_holder.getSurface().isValid()) {
                         return;
                     }
+                    if (mplayer1 != null) {
+                        try { mplayer1.release(); } catch (Throwable ignored) {}
+                    }
+                    mplayer1 = new MediaPlayer();
                     mplayer1.setSurface(ori_holder.getSurface());
                     mplayer1.setVolume(0, 0);
-                    mplayer1.setLooping(true);
+                    mplayer1.setLooping(false);
 
                     mplayer1.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
@@ -439,17 +440,15 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         mSurface = new Surface(mSurfacetexture);
                     }
 
-                    if (mMediaPlayer == null) {
-                        mMediaPlayer = new MediaPlayer();
-                    } else {
-                        mMediaPlayer.release();
-                        mMediaPlayer = new MediaPlayer();
+                    if (mMediaPlayer != null) {
+                        try { mMediaPlayer.release(); } catch (Throwable ignored) {}
                     }
+                    mMediaPlayer = new MediaPlayer();
 
                     mMediaPlayer.setSurface(mSurface);
 
                     mMediaPlayer.setVolume(0, 0);
-                    mMediaPlayer.setLooping(true);
+                    mMediaPlayer.setLooping(false);
 
                     mMediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
@@ -481,6 +480,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             || cam.equals(mcamera1))) {
                         LocalSoundPlayer.onVideoStopped();
                         ScreenKeepAwake.onVideoStopped();
+        PlaybackOverlay.onVideoStopped();
                     }
                 }
             });
@@ -540,26 +540,38 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 if (VcamConfig.isDisabled()) {
                     return;
                 }
-                String surfaceInfo = param.args[0].toString();
-                if (surfaceInfo.contains("Surface(name=null)")) {
-                    if (c2_reader_Surfcae == null) {
-                        c2_reader_Surfcae = (Surface) param.args[0];
-                    } else {
-                        if ((!c2_reader_Surfcae.equals(param.args[0])) && c2_reader_Surfcae_1 == null) {
-                            c2_reader_Surfcae_1 = (Surface) param.args[0];
+                Surface targetSurf = (Surface) param.args[0];
+                if (!targetSurf.isValid()) {
+                    return;
+                }
+                Surface vs = create_virtual_surface();
+                if (vs == null || !vs.isValid()) {
+                    return;
+                }
+                String surfaceInfo = targetSurf.toString();
+                synchronized (CAMERA2_PLAY_LOCK) {
+                    if (knownImageReaderSurfaces.contains(targetSurf) || surfaceInfo.contains("Surface(name=null)")) {
+                        if (c2_reader_Surfcae == null || !c2_reader_Surfcae.isValid()) {
+                            c2_reader_Surfcae = targetSurf;
+                        } else if ((!c2_reader_Surfcae.equals(targetSurf))
+                                && (c2_reader_Surfcae_1 == null || !c2_reader_Surfcae_1.isValid())) {
+                            c2_reader_Surfcae_1 = targetSurf;
                         }
-                    }
-                } else {
-                    if (c2_preview_Surfcae == null) {
-                        c2_preview_Surfcae = (Surface) param.args[0];
+                        synchronized (c2_reader_surfaces) {
+                            if (!c2_reader_surfaces.contains(targetSurf)) {
+                                c2_reader_surfaces.add(targetSurf);
+                            }
+                        }
                     } else {
-                        if ((!c2_preview_Surfcae.equals(param.args[0])) && c2_preview_Surfcae_1 == null) {
-                            c2_preview_Surfcae_1 = (Surface) param.args[0];
+                        if (c2_preview_Surfcae == null || !c2_preview_Surfcae.isValid()) {
+                            c2_preview_Surfcae = targetSurf;
+                        } else if ((!c2_preview_Surfcae.equals(targetSurf))
+                                && (c2_preview_Surfcae_1 == null || !c2_preview_Surfcae_1.isValid())) {
+                            c2_preview_Surfcae_1 = targetSurf;
                         }
                     }
                 }
-                
-                param.args[0] = c2_virtual_surface;
+                param.args[0] = vs;
                 // The reader/preview surface may arrive AFTER the first
                 // build() already ran process_camera2_play() with all
                 // surfaces still null (that run logs "完全执行" but starts
@@ -591,41 +603,48 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 Surface rm_surf = (Surface) param.args[0];
-                if (rm_surf.equals(c2_preview_Surfcae)) {
-                    c2_preview_Surfcae = null;
-                    preview0Playing = null;
-                    if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
-                    if (c2_player != null) { try { c2_player.release(); } catch (Throwable ignored) {} c2_player = null; }
+                boolean allStopped = false;
+                synchronized (CAMERA2_PLAY_LOCK) {
+                    if (rm_surf.equals(c2_preview_Surfcae)) {
+                        c2_preview_Surfcae = null;
+                        preview0Playing = null;
+                        if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
+                        if (c2_player != null) { try { c2_player.release(); } catch (Throwable ignored) {} c2_player = null; }
+                    }
+                    if (rm_surf.equals(c2_preview_Surfcae_1)) {
+                        c2_preview_Surfcae_1 = null;
+                        preview1Playing = null;
+                        if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
+                        if (c2_player_1 != null) { try { c2_player_1.release(); } catch (Throwable ignored) {} c2_player_1 = null; }
+                    }
+                    if (rm_surf.equals(c2_reader_Surfcae_1)) {
+                        c2_reader_Surfcae_1 = null;
+                        reader1Decoding = null;
+                        if (c2_hw_decode_obj_1 != null) { try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj_1 = null; }
+                    }
+                    if (rm_surf.equals(c2_reader_Surfcae)) {
+                        c2_reader_Surfcae = null;
+                        reader0Decoding = null;
+                        if (c2_hw_decode_obj != null) { try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj = null; }
+                    }
+                    synchronized (c2_reader_surfaces) {
+                        c2_reader_surfaces.remove(rm_surf);
+                    }
+                    VideoToFrames extraDec = readerDecoders.remove(rm_surf);
+                    if (extraDec != null) {
+                        try { extraDec.stopDecode(); } catch (Throwable ignored) {}
+                    }
+                    if (reader0Decoding == null && reader1Decoding == null
+                            && preview0Playing == null && preview1Playing == null
+                            && readerDecoders.isEmpty()) {
+                        videoSessionPrepared = false;
+                        allStopped = true;
+                    }
                 }
-                if (rm_surf.equals(c2_preview_Surfcae_1)) {
-                    c2_preview_Surfcae_1 = null;
-                    preview1Playing = null;
-                    if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
-                    if (c2_player_1 != null) { try { c2_player_1.release(); } catch (Throwable ignored) {} c2_player_1 = null; }
-                }
-                if (rm_surf.equals(c2_reader_Surfcae_1)) {
-                    c2_reader_Surfcae_1 = null;
-                    reader1Decoding = null;
-                    if (c2_hw_decode_obj_1 != null) { try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj_1 = null; }
-                }
-                if (rm_surf.equals(c2_reader_Surfcae)) {
-                    c2_reader_Surfcae = null;
-                    reader0Decoding = null;
-                    if (c2_hw_decode_obj != null) { try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {} c2_hw_decode_obj = null; }
-                }
-                synchronized (c2_reader_surfaces) {
-                    c2_reader_surfaces.remove(rm_surf);
-                }
-                VideoToFrames extraDec = readerDecoders.remove(rm_surf);
-                if (extraDec != null) {
-                    try { extraDec.stopDecode(); } catch (Throwable ignored) {}
-                }
-                if (reader0Decoding == null && reader1Decoding == null
-                        && preview0Playing == null && preview1Playing == null
-                        && readerDecoders.isEmpty()) {
-                    videoSessionPrepared = false;
+                if (allStopped) {
                     LocalSoundPlayer.onVideoStopped();
                     ScreenKeepAwake.onVideoStopped();
+                    PlaybackOverlay.onVideoStopped();
                 }
 
                 
@@ -701,34 +720,57 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         Object r = param.getResult();
-                        if (r instanceof Surface) {
-                            Surface s = (Surface) r;
-                            boolean isNew = false;
+                        if (!(r instanceof Surface)) return;
+                        Surface s = (Surface) r;
+                        if (!s.isValid()) return;
+
+                        // Filter out RGBA / RGB screen-capture / MediaProjection ImageReaders
+                        int fmt = imageReaderFormat;
+                        if (param.thisObject instanceof android.media.ImageReader) {
+                            try {
+                                fmt = ((android.media.ImageReader) param.thisObject).getImageFormat();
+                            } catch (Throwable ignored) {}
+                        }
+                        if (!isCameraImageFormat(fmt)) {
+                            return;
+                        }
+                        knownImageReaderSurfaces.add(s);
+
+                        if (VcamConfig.isDisabled()) return;
+                        if (!new File(video_path + "virtual.mp4").exists()) return;
+
+                        // Only auto-start decoding from getSurface() when a Camera2 open/session is active
+                        boolean cameraActiveNow = activeCameraDevice != null
+                                || (System.currentTimeMillis() - lastOpenCameraMs) < 5000L;
+                        if (!cameraActiveNow) {
+                            return;
+                        }
+
+                        boolean isNew = false;
+                        synchronized (CAMERA2_PLAY_LOCK) {
                             synchronized (c2_reader_surfaces) {
                                 if (!c2_reader_surfaces.contains(s)) {
                                     c2_reader_surfaces.add(s);
                                     isNew = true;
                                 }
                             }
-                            if (c2_reader_Surfcae == null) {
-                                c2_reader_Surfcae = s; isNew = true;
-                            } else if (!c2_reader_Surfcae.equals(s) && c2_reader_Surfcae_1 == null) {
-                                c2_reader_Surfcae_1 = s; isNew = true;
-                            }
-                            if (isNew) {
-                                
-                                try { process_camera2_play(); } catch (Throwable t) {
-                                    
-                                }
+                            if (c2_reader_Surfcae == null || !c2_reader_Surfcae.isValid()) {
+                                c2_reader_Surfcae = s;
+                                isNew = true;
+                            } else if (!c2_reader_Surfcae.equals(s)
+                                    && (c2_reader_Surfcae_1 == null || !c2_reader_Surfcae_1.isValid())) {
+                                c2_reader_Surfcae_1 = s;
+                                isNew = true;
                             }
                         }
-                    } catch (Throwable t) {
-                        
+                        if (isNew) {
+                            try { process_camera2_play(); } catch (Throwable ignored) {}
+                        }
+                    } catch (Throwable ignored) {
                     }
                 }
             });
-        } catch (Throwable t) {
-            
+        } catch (Throwable ignored) {
         }
 
         XposedHelpers.findAndHookMethod("android.hardware.camera2.CameraCaptureSession.CaptureCallback", lpparam.classLoader, "onCaptureFailed", CameraCaptureSession.class, CaptureRequest.class, CaptureFailure.class,
@@ -755,7 +797,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
-                int ret = (int) param.getResult();
+                Object resObj = param.getResult();
+                if (!(resObj instanceof Integer)) return;
+                int ret = (Integer) resObj;
                 if (ret <= 0) return;
                 try {
                     int sr = (int) XposedHelpers.callMethod(param.thisObject, "getSampleRate");
@@ -779,7 +823,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
-                int ret = (int) param.getResult();
+                Object resObj = param.getResult();
+                if (!(resObj instanceof Integer)) return;
+                int ret = (Integer) resObj;
                 if (ret <= 0) return;
                 try {
                     int sr = (int) XposedHelpers.callMethod(param.thisObject, "getSampleRate");
@@ -803,7 +849,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
-                int ret = (int) param.getResult();
+                Object resObj = param.getResult();
+                if (!(resObj instanceof Integer)) return;
+                int ret = (Integer) resObj;
                 if (ret <= 0) return;
                 try {
                     int sr = (int) XposedHelpers.callMethod(param.thisObject, "getSampleRate");
@@ -827,7 +875,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
                 if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
-                int ret = (int) param.getResult();
+                Object resObj = param.getResult();
+                if (!(resObj instanceof Integer)) return;
+                int ret = (Integer) resObj;
                 if (ret <= 0) return;
                 try {
                     int sr = (int) XposedHelpers.callMethod(param.thisObject, "getSampleRate");
@@ -867,60 +917,119 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     // values as landscape (gravity along +x) without modifying video.
     private void hookSensorLandscape(ClassLoader cl) {
         try {
-            // Wrap listeners at registration: modify accel/gravity events
-            // before Tencent's listener sees them.
+            // Wrap listeners at registration & map back at unregisterListener so
+            // SensorOrientationController never leaks or receives callbacks after destroy.
             XC_MethodHook wrap = new XC_MethodHook() {
                 @Override protected void beforeHookedMethod(MethodHookParam param) {
                     try {
-                        if (param.args.length == 0) return;
+                        if (param.args.length < 2) return;
                         final Object orig = param.args[0];
                         if (orig == null || orig instanceof android.hardware.SensorEventListener
                                 && orig.getClass().getName().startsWith("com.example.vcam")) return;
                         if (!(orig instanceof android.hardware.SensorEventListener)) return;
-                        // Selective spoof: only OrientationEventListener.
-                        // Spoofing SensorOrientationController alone left
-                        // local preview sideways, so roles are swapped.
                         if (!orig.getClass().getName().contains("SensorOrientationController")) return;
                         final android.hardware.SensorEventListener listener =
                                 (android.hardware.SensorEventListener) orig;
-                        param.args[0] = new android.hardware.SensorEventListener() {
-                            @Override public void onSensorChanged(android.hardware.SensorEvent e) {
-                                if (!VcamConfig.isSensorLand()) {
-                                    listener.onSensorChanged(e);
-                                    return;
-                                }
-                                try {
-                                    int type = e.sensor.getType();
-                                    if ((type == android.hardware.Sensor.TYPE_ACCELEROMETER
-                                            || type == android.hardware.Sensor.TYPE_GRAVITY)
-                                            && e.values.length >= 3) {
-                                        // Record real orientation before
-                                        // spoofing, for preview compensation.
-                                        // Hysteresis: only switch when one
-                                        // axis clearly dominates, so a flat
-                                        // phone or a 45-degree tilt does not
-                                        // flip the preview back and forth.
-                                        float ax = Math.abs(e.values[0]);
-                                        float ay = Math.abs(e.values[1]);
-                                        if (ay > 4f && ay > ax * 1.3f) {
-                                            deviceOrientation = 0;
-                                        } else if (ax > 4f && ax > ay * 1.3f) {
-                                            deviceOrientation = e.values[0] >= 0 ? 1 : 2;
+                        final android.hardware.Sensor sensor = (param.args[1] instanceof android.hardware.Sensor)
+                                ? (android.hardware.Sensor) param.args[1] : null;
+                        android.hardware.SensorEventListener wrapped;
+                        synchronized (SENSOR_WRAP_LOCK) {
+                            wrapped = sensorListenerWrappers.get(listener);
+                            if (wrapped == null) {
+                                wrapped = new android.hardware.SensorEventListener() {
+                                    @Override public void onSensorChanged(android.hardware.SensorEvent e) {
+                                        if (!VcamConfig.isSensorLand()) {
+                                            listener.onSensorChanged(e);
+                                            return;
                                         }
-                                        e.values[0] = 9.81f;
-                                        e.values[1] = 0f;
-                                        e.values[2] = 0f;
+                                        try {
+                                            int type = e.sensor.getType();
+                                            if ((type == android.hardware.Sensor.TYPE_ACCELEROMETER
+                                                    || type == android.hardware.Sensor.TYPE_GRAVITY)
+                                                    && e.values.length >= 3) {
+                                                float ax = Math.abs(e.values[0]);
+                                                float ay = Math.abs(e.values[1]);
+                                                if (ay > 4f && ay > ax * 1.3f) {
+                                                    deviceOrientation = 0;
+                                                } else if (ax > 4f && ax > ay * 1.3f) {
+                                                    deviceOrientation = e.values[0] >= 0 ? 1 : 2;
+                                                }
+                                                e.values[0] = 9.81f;
+                                                e.values[1] = 0f;
+                                                e.values[2] = 0f;
+                                            }
+                                        } catch (Throwable ignored) {}
+                                        listener.onSensorChanged(e);
                                     }
-                                } catch (Throwable ignored) {}
-                                listener.onSensorChanged(e);
+                                    @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) {
+                                        listener.onAccuracyChanged(s, a);
+                                    }
+                                };
+                                sensorListenerWrappers.put(listener, wrapped);
                             }
-                            @Override public void onAccuracyChanged(android.hardware.Sensor s, int a) {
-                                listener.onAccuracyChanged(s, a);
+                            if (sensor != null) {
+                                java.util.Set<android.hardware.Sensor> sSet = sensorListenerSensors.get(listener);
+                                if (sSet == null) {
+                                    sSet = new java.util.HashSet<>();
+                                    sensorListenerSensors.put(listener, sSet);
+                                }
+                                sSet.add(sensor);
                             }
-                        };
+                        }
+                        param.args[0] = wrapped;
                     } catch (Throwable ignored) {}
                 }
             };
+
+            XC_MethodHook unwrapAll = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length == 0 || !(param.args[0] instanceof android.hardware.SensorEventListener)) {
+                            return;
+                        }
+                        android.hardware.SensorEventListener orig = (android.hardware.SensorEventListener) param.args[0];
+                        android.hardware.SensorEventListener wrapped;
+                        synchronized (SENSOR_WRAP_LOCK) {
+                            wrapped = sensorListenerWrappers.remove(orig);
+                            sensorListenerSensors.remove(orig);
+                        }
+                        if (wrapped != null) {
+                            param.args[0] = wrapped;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+
+            XC_MethodHook unwrapOne = new XC_MethodHook() {
+                @Override protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.args.length < 2 || !(param.args[0] instanceof android.hardware.SensorEventListener)) {
+                            return;
+                        }
+                        android.hardware.SensorEventListener orig = (android.hardware.SensorEventListener) param.args[0];
+                        android.hardware.Sensor sensor = (param.args[1] instanceof android.hardware.Sensor)
+                                ? (android.hardware.Sensor) param.args[1] : null;
+                        android.hardware.SensorEventListener wrapped;
+                        synchronized (SENSOR_WRAP_LOCK) {
+                            wrapped = sensorListenerWrappers.get(orig);
+                            if (wrapped != null && sensor != null) {
+                                java.util.Set<android.hardware.Sensor> sSet = sensorListenerSensors.get(orig);
+                                if (sSet != null) {
+                                    sSet.remove(sensor);
+                                    if (sSet.isEmpty()) {
+                                        sensorListenerSensors.remove(orig);
+                                        sensorListenerWrappers.remove(orig);
+                                    }
+                                }
+                            }
+                        }
+                        if (wrapped != null) {
+                            param.args[0] = wrapped;
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            };
+
             try {
                 XposedHelpers.findAndHookMethod("android.hardware.SensorManager", cl,
                         "registerListener", android.hardware.SensorEventListener.class,
@@ -942,9 +1051,16 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         android.hardware.Sensor.class, int.class, int.class,
                         android.os.Handler.class, wrap);
             } catch (Throwable ignored) {}
-            
-        } catch (Throwable th) {
-            
+            try {
+                XposedHelpers.findAndHookMethod("android.hardware.SensorManager", cl,
+                        "unregisterListener", android.hardware.SensorEventListener.class, unwrapAll);
+            } catch (Throwable ignored) {}
+            try {
+                XposedHelpers.findAndHookMethod("android.hardware.SensorManager", cl,
+                        "unregisterListener", android.hardware.SensorEventListener.class,
+                        android.hardware.Sensor.class, unwrapOne);
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
         }
     }
 
@@ -1146,6 +1262,16 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
 
+    private static boolean isCameraImageFormat(int fmt) {
+        // Reject RGBA/RGB formats typically used by MediaProjection screen sharing & screenshots
+        return fmt == 0
+                || fmt == android.graphics.ImageFormat.YUV_420_888
+                || fmt == android.graphics.ImageFormat.NV21
+                || fmt == android.graphics.ImageFormat.YV12
+                || fmt == android.graphics.ImageFormat.JPEG
+                || fmt == android.graphics.ImageFormat.PRIVATE;
+    }
+
     static boolean isModuleDisabled() {
         return VcamConfig.isDisabled();
     }
@@ -1155,16 +1281,94 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
      * - If "继续上次进度播放" is ON: resumes from MediaSyncClock.getResumeStartUs()
      * - If OFF ("从头播放"): resets video, mic audio, and local speaker audio cleanly to 00:00
      */
+    static boolean hasActiveVirtualVideo() {
+        return reader0Decoding != null || reader1Decoding != null
+                || preview0Playing != null || preview1Playing != null
+                || !readerDecoders.isEmpty();
+    }
+
+    static boolean hasValidReaderSurface() {
+        try {
+            if (c2_reader_Surfcae != null && c2_reader_Surfcae.isValid()) return true;
+            if (c2_reader_Surfcae_1 != null && c2_reader_Surfcae_1.isValid()) return true;
+            synchronized (c2_reader_surfaces) {
+                for (Surface s : c2_reader_surfaces) {
+                    if (s != null && s.isValid()) return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    static void onModuleTemporarilyDisabled(boolean keepOverlayForRestore) {
+        stopAllPlayersStatic(keepOverlayForRestore);
+    }
+
+    static void onModuleReenabledFromOverlay() {
+        HookMain inst = instanceRef;
+        if (inst != null && !isModuleDisabled()) {
+            try {
+                if (hasValidReaderSurface()
+                        || (c2_preview_Surfcae != null && c2_preview_Surfcae.isValid())) {
+                    MediaSyncClock.markBackgroundInterrupted();
+                    inst.process_camera2_play();
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    static void onVideoDecoderExited(VideoToFrames exited) {
+        if (exited == null) return;
+        boolean shouldStopAll = false;
+        synchronized (CAMERA2_PLAY_LOCK) {
+            boolean changed = false;
+            if (exited == c2_hw_decode_obj) {
+                c2_hw_decode_obj = null;
+                reader0Decoding = null;
+                changed = true;
+            }
+            if (exited == c2_hw_decode_obj_1) {
+                c2_hw_decode_obj_1 = null;
+                reader1Decoding = null;
+                changed = true;
+            }
+            synchronized (readerDecoders) {
+                java.util.Iterator<Map.Entry<Surface, VideoToFrames>> it = readerDecoders.entrySet().iterator();
+                while (it.hasNext()) {
+                    if (it.next().getValue() == exited) {
+                        it.remove();
+                        changed = true;
+                    }
+                }
+            }
+            if (changed && !hasActiveVirtualVideo()) {
+                videoSessionPrepared = false;
+                shouldStopAll = true;
+            }
+        }
+        if (shouldStopAll) {
+            LocalSoundPlayer.onVideoStopped();
+            ScreenKeepAwake.onVideoStopped();
+            PlaybackOverlay.onVideoStopped();
+        }
+    }
+
     private long prepareVideoSessionStart() {
         if (videoSessionPrepared) {
             return currentSessionStartUs;
         }
         videoSessionPrepared = true;
         VcamConfig.forceRefresh();
-        if (VcamConfig.isResumeProgress()) {
-            long resumeUs = MediaSyncClock.getResumeStartUs();
+        boolean autoResumeAfterInterrupt = MediaSyncClock.consumeBackgroundInterrupted();
+        if (VcamConfig.isResumeProgress() || autoResumeAfterInterrupt) {
+            boolean wasCompleted = MediaSyncClock.isPlaybackCompleted();
+            long resumeUs = wasCompleted ? 0L : MediaSyncClock.getResumeStartUs();
             currentSessionStartUs = resumeUs;
             MediaSyncClock.anchorPosition(resumeUs);
+            if (wasCompleted || autoResumeAfterInterrupt) {
+                AudioInjector.seekToUs(resumeUs);
+                LocalSoundPlayer.seekToUs(resumeUs);
+            }
             return resumeUs;
         } else {
             currentSessionStartUs = 0L;
@@ -1176,25 +1380,34 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
     private void stopAllPlayers() {
+        stopAllPlayersStatic(false);
+    }
+
+    static void stopAllPlayersStatic(boolean keepOverlayForRestore) {
         MediaSyncClock.saveCurrentProgressNow();
-        videoSessionPrepared = false;
-        currentSessionStartUs = 0L;
-        try { if (c2_hw_decode_obj != null) { c2_hw_decode_obj.stopDecode(); c2_hw_decode_obj = null; } } catch (Throwable ignored) {}
-        try { if (c2_hw_decode_obj_1 != null) { c2_hw_decode_obj_1.stopDecode(); c2_hw_decode_obj_1 = null; } } catch (Throwable ignored) {}
-        synchronized (readerDecoders) {
-            for (VideoToFrames v : readerDecoders.values()) {
-                try { v.stopDecode(); } catch (Throwable ignored) {}
+        synchronized (CAMERA2_PLAY_LOCK) {
+            videoSessionPrepared = false;
+            currentSessionStartUs = 0L;
+            try { if (c2_hw_decode_obj != null) { c2_hw_decode_obj.stopDecode(); c2_hw_decode_obj = null; } } catch (Throwable ignored) {}
+            try { if (c2_hw_decode_obj_1 != null) { c2_hw_decode_obj_1.stopDecode(); c2_hw_decode_obj_1 = null; } } catch (Throwable ignored) {}
+            synchronized (readerDecoders) {
+                for (VideoToFrames v : readerDecoders.values()) {
+                    try { v.stopDecode(); } catch (Throwable ignored) {}
+                }
+                readerDecoders.clear();
             }
-            readerDecoders.clear();
+            try { if (c2_player != null) { c2_player.release(); c2_player = null; } } catch (Throwable ignored) {}
+            try { if (c2_player_1 != null) { c2_player_1.release(); c2_player_1 = null; } } catch (Throwable ignored) {}
+            reader0Decoding = null; reader1Decoding = null;
+            preview0Playing = null; preview1Playing = null;
+            if (previewRotator0 != null) { try { previewRotator0.stop(); } catch (Throwable ignored) {} previewRotator0 = null; }
+            if (previewRotator1 != null) { try { previewRotator1.stop(); } catch (Throwable ignored) {} previewRotator1 = null; }
         }
-        try { if (c2_player != null) { c2_player.release(); c2_player = null; } } catch (Throwable ignored) {}
-        try { if (c2_player_1 != null) { c2_player_1.release(); c2_player_1 = null; } } catch (Throwable ignored) {}
-        reader0Decoding = null; reader1Decoding = null;
-        preview0Playing = null; preview1Playing = null;
-        if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
-        if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
         LocalSoundPlayer.onVideoStopped();
         ScreenKeepAwake.onVideoStopped();
+        if (!keepOverlayForRestore) {
+            PlaybackOverlay.onVideoStopped();
+        }
     }
 
 
@@ -1219,417 +1432,462 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     private void process_camera2_play() {
         if (isModuleDisabled()) {
-            if (reader0Decoding != null || preview0Playing != null) stopAllPlayers();
+            if (hasActiveVirtualVideo()) stopAllPlayers();
             return;
         }
-        // build()/addTarget() can fire per capture request. If every
-        // known surface is already being fed, return immediately:
-        // no file IO, no logging (logd IPC per call visibly lags).
-        boolean reader0Done = c2_reader_Surfcae == null || c2_reader_Surfcae.equals(reader0Decoding);
-        boolean reader1Done = c2_reader_Surfcae_1 == null || c2_reader_Surfcae_1.equals(reader1Decoding);
-        boolean preview0Done = c2_preview_Surfcae == null || c2_preview_Surfcae.equals(preview0Playing);
-        boolean preview1Done = c2_preview_Surfcae_1 == null || c2_preview_Surfcae_1.equals(preview1Playing);
-        boolean extraDone = true;
-        synchronized (c2_reader_surfaces) {
-            for (Surface s : c2_reader_surfaces) {
-                if (s.equals(c2_reader_Surfcae) || s.equals(c2_reader_Surfcae_1)) continue;
-                if (!readerDecoders.containsKey(s)) { extraDone = false; break; }
-            }
-        }
-        if (reader0Done && reader1Done && preview0Done && preview1Done && extraDone
-                && (reader0Decoding != null || preview0Playing != null)) {
-            return;
-        }
-        // Sync runs on a background thread; if the material already
-        // landed in the target's internal dir, decode from there even
-        // if video_path still points at DCIM/Android-data.
-        try {
-            if (toast_content != null) {
-                File internal = new File(toast_content.getFilesDir(), "Camera1/virtual.mp4");
-                if (internal.exists() && internal.length() > 0) {
-                    video_path = internal.getParentFile().getAbsolutePath() + "/";
+        boolean shouldNotifyStarted = false;
+        synchronized (CAMERA2_PLAY_LOCK) {
+            if (isModuleDisabled()) return;
+
+            boolean reader0Done = c2_reader_Surfcae == null || !c2_reader_Surfcae.isValid()
+                    || c2_reader_Surfcae.equals(reader0Decoding);
+            boolean reader1Done = c2_reader_Surfcae_1 == null || !c2_reader_Surfcae_1.isValid()
+                    || c2_reader_Surfcae_1.equals(reader1Decoding);
+            boolean preview0Done = c2_preview_Surfcae == null || !c2_preview_Surfcae.isValid()
+                    || c2_preview_Surfcae.equals(preview0Playing);
+            boolean preview1Done = c2_preview_Surfcae_1 == null || !c2_preview_Surfcae_1.isValid()
+                    || c2_preview_Surfcae_1.equals(preview1Playing);
+            boolean extraDone = true;
+            synchronized (c2_reader_surfaces) {
+                for (Surface s : c2_reader_surfaces) {
+                    if (s == null || !s.isValid()) continue;
+                    if (s.equals(c2_reader_Surfcae) || s.equals(c2_reader_Surfcae_1)) continue;
+                    if (!readerDecoders.containsKey(s)) { extraDone = false; break; }
                 }
             }
-        } catch (Throwable ignored) {}
-        boolean hadActiveDecoder = (reader0Decoding != null || reader1Decoding != null
-                || preview0Playing != null || preview1Playing != null || !readerDecoders.isEmpty());
-        if (!hadActiveDecoder) {
-            videoSessionPrepared = false;
-        }
-        long startUs = prepareVideoSessionStart();
-        boolean newDecoderStarted = false;
-
-        if (c2_reader_Surfcae != null && !c2_reader_Surfcae.equals(reader0Decoding)) {
-            if (c2_hw_decode_obj != null) {
-                c2_hw_decode_obj.stopDecode();
-                c2_hw_decode_obj = null;
+            if (reader0Done && reader1Done && preview0Done && preview1Done && extraDone
+                    && hasActiveVirtualVideo()) {
+                return;
             }
 
-            c2_hw_decode_obj = new VideoToFrames();
             try {
-                if (imageReaderFormat == 256) {
-                    c2_hw_decode_obj.setSaveFrames("null", OutputImageFormat.JPEG);
-                } else {
-                    c2_hw_decode_obj.setSaveFrames("null", OutputImageFormat.NV21);
+                if (toast_content != null) {
+                    File internal = new File(toast_content.getFilesDir(), "Camera1/virtual.mp4");
+                    if (internal.exists() && internal.length() > 0) {
+                        video_path = internal.getParentFile().getAbsolutePath() + "/";
+                    }
                 }
-                c2_hw_decode_obj.set_surfcae(c2_reader_Surfcae);
-                c2_hw_decode_obj.setStartPositionUs(startUs);
-                c2_hw_decode_obj.decode(video_path + "virtual.mp4");
-                reader0Decoding = c2_reader_Surfcae;
-                newDecoderStarted = true;
-            } catch (Throwable throwable) {
-                
-            }
-        }
+            } catch (Throwable ignored) {}
 
-        if (c2_reader_Surfcae_1 != null && !c2_reader_Surfcae_1.equals(reader1Decoding)) {
-            if (c2_hw_decode_obj_1 != null) {
-                c2_hw_decode_obj_1.stopDecode();
-                c2_hw_decode_obj_1 = null;
+            if (!new File(video_path + "virtual.mp4").exists()) {
+                return;
             }
 
-            c2_hw_decode_obj_1 = new VideoToFrames();
-            try {
-                if (imageReaderFormat == 256) {
-                    c2_hw_decode_obj_1.setSaveFrames("null", OutputImageFormat.JPEG);
-                } else {
-                    c2_hw_decode_obj_1.setSaveFrames("null", OutputImageFormat.NV21);
+            if (!hasActiveVirtualVideo()) {
+                videoSessionPrepared = false;
+            }
+            long startUs = prepareVideoSessionStart();
+            boolean newDecoderStarted = false;
+
+            if (c2_reader_Surfcae != null && c2_reader_Surfcae.isValid()
+                    && !c2_reader_Surfcae.equals(reader0Decoding)) {
+                if (c2_hw_decode_obj != null) {
+                    try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {}
+                    c2_hw_decode_obj = null;
                 }
-                c2_hw_decode_obj_1.set_surfcae(c2_reader_Surfcae_1);
-                c2_hw_decode_obj_1.setStartPositionUs(startUs);
-                c2_hw_decode_obj_1.decode(video_path + "virtual.mp4");
-                reader1Decoding = c2_reader_Surfcae_1;
-                newDecoderStarted = true;
-            } catch (Throwable throwable) {
-                
-            }
-        }
-
-
-        if (c2_preview_Surfcae != null && !c2_preview_Surfcae.equals(preview0Playing)) {
-            if (c2_player != null) {
-                try { c2_player.release(); } catch (Throwable ignored) {}
-                c2_player = null;
-            }
-            preview0Playing = c2_preview_Surfcae;
-            boolean previewDec0 = startPreviewDecoder(c2_preview_Surfcae, true);
-            if (!previewDec0) {
-                c2_player = new MediaPlayer();
-                c2_player.setSurface(c2_preview_Surfcae);
-                c2_player.setVolume(0, 0);
-                c2_player.setLooping(true);
+                VideoToFrames dec = new VideoToFrames();
                 try {
-                    c2_player.setOnPreparedListener(mp -> {
-                        long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
-                        if (syncMs > 100 && syncMs < mp.getDuration()) {
-                            mp.seekTo((int) syncMs);
-                        }
-                        mp.start();
-                    });
-                    c2_player.setDataSource(video_path + "virtual.mp4");
-                    c2_player.prepareAsync();
-                } catch (Exception ignored) {}
-            }
-        }
-
-        if (c2_preview_Surfcae_1 != null && !c2_preview_Surfcae_1.equals(preview1Playing)) {
-            if (c2_player_1 != null) {
-                try { c2_player_1.release(); } catch (Throwable ignored) {}
-                c2_player_1 = null;
-            }
-            preview1Playing = c2_preview_Surfcae_1;
-            boolean previewDec1 = startPreviewDecoder(c2_preview_Surfcae_1, false);
-            if (!previewDec1) {
-                c2_player_1 = new MediaPlayer();
-                c2_player_1.setSurface(c2_preview_Surfcae_1);
-                c2_player_1.setVolume(0, 0);
-                c2_player_1.setLooping(true);
-                try {
-                    c2_player_1.setOnPreparedListener(mp -> {
-                        long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
-                        if (syncMs > 100 && syncMs < mp.getDuration()) {
-                            mp.seekTo((int) syncMs);
-                        }
-                        mp.start();
-                    });
-                    c2_player_1.setDataSource(video_path + "virtual.mp4");
-                    c2_player_1.prepareAsync();
-                } catch (Exception ignored) {}
-            }
-        }
-        // Feed any additional reader surfaces beyond the first two.
-        synchronized (c2_reader_surfaces) {
-            for (Surface s : c2_reader_surfaces) {
-                if (s.equals(c2_reader_Surfcae) || s.equals(c2_reader_Surfcae_1)) continue;
-                if (readerDecoders.containsKey(s)) continue;
-                try {
-                    VideoToFrames v = new VideoToFrames();
-                    v.setSaveFrames("null", imageReaderFormat == 256
+                    dec.setSaveFrames("null", imageReaderFormat == 256
                             ? OutputImageFormat.JPEG : OutputImageFormat.NV21);
-                    v.set_surfcae(s);
-                    v.setStartPositionUs(startUs);
-                    v.decode(video_path + "virtual.mp4");
-                    readerDecoders.put(s, v);
+                    dec.set_surfcae(c2_reader_Surfcae);
+                    dec.setStartPositionUs(startUs);
+                    dec.decode(video_path + "virtual.mp4");
+                    c2_hw_decode_obj = dec;
+                    reader0Decoding = c2_reader_Surfcae;
                     newDecoderStarted = true;
-                } catch (Throwable th) {
-                    
+                } catch (Throwable ignored) {}
+            }
+
+            if (c2_reader_Surfcae_1 != null && c2_reader_Surfcae_1.isValid()
+                    && !c2_reader_Surfcae_1.equals(reader1Decoding)) {
+                if (c2_hw_decode_obj_1 != null) {
+                    try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {}
+                    c2_hw_decode_obj_1 = null;
+                }
+                VideoToFrames dec1 = new VideoToFrames();
+                try {
+                    dec1.setSaveFrames("null", imageReaderFormat == 256
+                            ? OutputImageFormat.JPEG : OutputImageFormat.NV21);
+                    dec1.set_surfcae(c2_reader_Surfcae_1);
+                    dec1.setStartPositionUs(startUs);
+                    dec1.decode(video_path + "virtual.mp4");
+                    c2_hw_decode_obj_1 = dec1;
+                    reader1Decoding = c2_reader_Surfcae_1;
+                    newDecoderStarted = true;
+                } catch (Throwable ignored) {}
+            }
+
+            if (c2_preview_Surfcae != null && c2_preview_Surfcae.isValid()
+                    && !c2_preview_Surfcae.equals(preview0Playing)) {
+                if (c2_player != null) {
+                    try { c2_player.release(); } catch (Throwable ignored) {}
+                    c2_player = null;
+                }
+                preview0Playing = c2_preview_Surfcae;
+                boolean previewDec0 = startPreviewDecoder(c2_preview_Surfcae, true);
+                if (!previewDec0) {
+                    final MediaPlayer mp0 = new MediaPlayer();
+                    c2_player = mp0;
+                    try {
+                        mp0.setSurface(c2_preview_Surfcae);
+                        mp0.setVolume(0, 0);
+                        mp0.setLooping(false);
+                        mp0.setOnErrorListener((m, w, e) -> true);
+                        mp0.setOnPreparedListener(mp -> {
+                            try {
+                                if (c2_player != mp) return;
+                                long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+                                int dur = mp.getDuration();
+                                if (dur > 0 && syncMs > 100 && syncMs < dur) {
+                                    mp.seekTo((int) syncMs);
+                                }
+                                mp.start();
+                            } catch (Throwable ignored) {}
+                        });
+                        mp0.setDataSource(video_path + "virtual.mp4");
+                        mp0.prepareAsync();
+                        newDecoderStarted = true;
+                    } catch (Throwable ignored) {
+                        try { mp0.release(); } catch (Throwable ignored2) {}
+                        if (c2_player == mp0) c2_player = null;
+                    }
+                } else {
+                    newDecoderStarted = true;
                 }
             }
+
+            if (c2_preview_Surfcae_1 != null && c2_preview_Surfcae_1.isValid()
+                    && !c2_preview_Surfcae_1.equals(preview1Playing)) {
+                if (c2_player_1 != null) {
+                    try { c2_player_1.release(); } catch (Throwable ignored) {}
+                    c2_player_1 = null;
+                }
+                preview1Playing = c2_preview_Surfcae_1;
+                boolean previewDec1 = startPreviewDecoder(c2_preview_Surfcae_1, false);
+                if (!previewDec1) {
+                    final MediaPlayer mp1 = new MediaPlayer();
+                    c2_player_1 = mp1;
+                    try {
+                        mp1.setSurface(c2_preview_Surfcae_1);
+                        mp1.setVolume(0, 0);
+                        mp1.setLooping(false);
+                        mp1.setOnErrorListener((m, w, e) -> true);
+                        mp1.setOnPreparedListener(mp -> {
+                            try {
+                                if (c2_player_1 != mp) return;
+                                long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;
+                                int dur = mp.getDuration();
+                                if (dur > 0 && syncMs > 100 && syncMs < dur) {
+                                    mp.seekTo((int) syncMs);
+                                }
+                                mp.start();
+                            } catch (Throwable ignored) {}
+                        });
+                        mp1.setDataSource(video_path + "virtual.mp4");
+                        mp1.prepareAsync();
+                        newDecoderStarted = true;
+                    } catch (Throwable ignored) {
+                        try { mp1.release(); } catch (Throwable ignored2) {}
+                        if (c2_player_1 == mp1) c2_player_1 = null;
+                    }
+                } else {
+                    newDecoderStarted = true;
+                }
+            }
+
+            synchronized (c2_reader_surfaces) {
+                java.util.Iterator<Surface> sit = c2_reader_surfaces.iterator();
+                while (sit.hasNext()) {
+                    Surface s = sit.next();
+                    if (s == null || !s.isValid()) {
+                        sit.remove();
+                        continue;
+                    }
+                    if (s.equals(c2_reader_Surfcae) || s.equals(c2_reader_Surfcae_1)) continue;
+                    if (readerDecoders.containsKey(s)) continue;
+                    try {
+                        VideoToFrames v = new VideoToFrames();
+                        v.setSaveFrames("null", imageReaderFormat == 256
+                                ? OutputImageFormat.JPEG : OutputImageFormat.NV21);
+                        v.set_surfcae(s);
+                        v.setStartPositionUs(startUs);
+                        v.decode(video_path + "virtual.mp4");
+                        readerDecoders.put(s, v);
+                        newDecoderStarted = true;
+                    } catch (Throwable ignored) {}
+                }
+            }
+
+            shouldNotifyStarted = newDecoderStarted || hasActiveVirtualVideo();
         }
-        if (newDecoderStarted || reader0Decoding != null || preview0Playing != null) {
+        if (shouldNotifyStarted) {
             LocalSoundPlayer.onVideoStarted();
             ScreenKeepAwake.onVideoStarted();
+            PlaybackOverlay.onVideoStarted();
         }
     }
 
     private Surface create_virtual_surface() {
-        if (need_recreate) {
-            if (c2_virtual_surfaceTexture != null) {
-                c2_virtual_surfaceTexture.release();
-                c2_virtual_surfaceTexture = null;
+        synchronized (VIRTUAL_SURFACE_LOCK) {
+            if (need_recreate || c2_virtual_surface == null || !c2_virtual_surface.isValid()) {
+                if (c2_virtual_surface != null) {
+                    try { c2_virtual_surface.release(); } catch (Throwable ignored) {}
+                    c2_virtual_surface = null;
+                }
+                if (c2_virtual_surfaceTexture != null) {
+                    try { c2_virtual_surfaceTexture.release(); } catch (Throwable ignored) {}
+                    c2_virtual_surfaceTexture = null;
+                }
+                c2_virtual_surfaceTexture = new SurfaceTexture(15);
+                c2_virtual_surface = new Surface(c2_virtual_surfaceTexture);
+                need_recreate = false;
             }
-            if (c2_virtual_surface != null) {
-                c2_virtual_surface.release();
-                c2_virtual_surface = null;
-            }
-            c2_virtual_surfaceTexture = new SurfaceTexture(15);
-            c2_virtual_surface = new Surface(c2_virtual_surfaceTexture);
-            need_recreate = false;
-        } else {
-            if (c2_virtual_surface == null) {
-                need_recreate = true;
-                c2_virtual_surface = create_virtual_surface();
-            }
+            return c2_virtual_surface;
         }
-        
-        return c2_virtual_surface;
     }
 
     private void process_camera2_init(Class hooked_class) {
+        if (hooked_class == null || !hookedStateCallbackClasses.add(hooked_class)) {
+            return;
+        }
 
         XposedHelpers.findAndHookMethod(hooked_class, "onOpened", CameraDevice.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                MediaSyncClock.saveCurrentProgressNow();
-                videoSessionPrepared = false;
-                activeCameraDevice = (CameraDevice) param.args[0];
-                need_recreate = true;
-                create_virtual_surface();
-                if (c2_player != null) {
-                    c2_player.stop();
-                    c2_player.reset();
-                    c2_player.release();
-                    c2_player = null;
-                }
-                if (c2_hw_decode_obj_1 != null) {
-                    c2_hw_decode_obj_1.stopDecode();
-                    c2_hw_decode_obj_1 = null;
-                }
-                if (c2_hw_decode_obj != null) {
-                    c2_hw_decode_obj.stopDecode();
-                    c2_hw_decode_obj = null;
-                }
-                if (c2_player_1 != null) {
-                    c2_player_1.stop();
-                    c2_player_1.reset();
-                    c2_player_1.release();
-                    c2_player_1 = null;
-                }
-                c2_preview_Surfcae_1 = null;
-                c2_reader_Surfcae_1 = null;
-                c2_reader_Surfcae = null;
-                c2_preview_Surfcae = null;
-                reader0Decoding = null;
-                reader1Decoding = null;
-                synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
-                synchronized (readerDecoders) {
-                    for (VideoToFrames v : readerDecoders.values()) {
-                        try { v.stopDecode(); } catch (Throwable ignored) {}
-                    }
-                    readerDecoders.clear();
-                }
-                preview0Playing = null;
-                preview1Playing = null;
-                is_first_hook_build = true;
-                
+                if (param.args[0] == null) return;
+                Class<?> devCls = param.args[0].getClass();
+                installCameraDeviceHooksOnce(devCls);
 
+                if (isModuleDisabled()) {
+                    return;
+                }
                 File file = new File(video_path + "virtual.mp4");
                 if (!file.exists()) {
                     return;
                 }
-                Class<?> devCls = param.args[0].getClass();
-                if (!hookedCameraDeviceClasses.add(devCls)) {
-                    return;
-                }
-                try {
-                    XposedHelpers.findAndHookMethod(devCls, "close", new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
-                            if (paramd.thisObject != null && paramd.thisObject == activeCameraDevice) {
-                                activeCameraDevice = null;
-                                stopAllPlayers();
-                                c2_preview_Surfcae_1 = null;
-                                c2_reader_Surfcae_1 = null;
-                                c2_reader_Surfcae = null;
-                                c2_preview_Surfcae = null;
-                                synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
-                                need_recreate = true;
-                                is_first_hook_build = true;
-                            }
-                        }
-                    });
-                } catch (Throwable ignored) {}
-                XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
-                        if (paramd.args[0] != null && !isModuleDisabled()) {
-                            
-                            paramd.args[0] = Arrays.asList(c2_virtual_surface);
-                            if (paramd.args[1] != null) {
-                                process_camera2Session_callback((CameraCaptureSession.StateCallback) paramd.args[1]);
-                            }
-                        }
+                MediaSyncClock.saveCurrentProgressNow();
+                synchronized (CAMERA2_PLAY_LOCK) {
+                    videoSessionPrepared = false;
+                    activeCameraDevice = (CameraDevice) param.args[0];
+                    need_recreate = true;
+                    create_virtual_surface();
+                    if (c2_player != null) {
+                        try { c2_player.release(); } catch (Throwable ignored) {}
+                        c2_player = null;
                     }
-                });
-
-/*                XposedHelpers.findAndHookMethod(param.args[0].getClass(), "close", new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
-                        
-                        if (c2_hw_decode_obj != null) {
-                            c2_hw_decode_obj.stopDecode();
-                            c2_hw_decode_obj = null;
-                        }
-                        if (c2_hw_decode_obj_1 != null) {
-                            c2_hw_decode_obj_1.stopDecode();
-                            c2_hw_decode_obj_1 = null;
-                        }
-                        if (c2_player != null) {
-                            c2_player.release();
-                            c2_player = null;
-                        }
-                        if (c2_player_1 != null){
-                            c2_player_1.release();
-                            c2_player_1 = null;
-                        }
-                        c2_preview_Surfcae_1 = null;
-                        c2_reader_Surfcae_1 = null;
-                        c2_reader_Surfcae = null;
-                        c2_preview_Surfcae = null;
-                        need_recreate = true;
-                        is_first_hook_build= true;
+                    if (c2_hw_decode_obj_1 != null) {
+                        try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {}
+                        c2_hw_decode_obj_1 = null;
                     }
-                });*/
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    XposedHelpers.findAndHookMethod(devCls, "createCaptureSessionByOutputConfigurations", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            super.beforeHookedMethod(param);
-                            if (param.args[0] != null && !isModuleDisabled()) {
-                                outputConfiguration = new OutputConfiguration(c2_virtual_surface);
-                                param.args[0] = Arrays.asList(outputConfiguration);
-
-                                
-                                if (param.args[1] != null) {
-                                    process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
-                                }
-                            }
+                    if (c2_hw_decode_obj != null) {
+                        try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {}
+                        c2_hw_decode_obj = null;
+                    }
+                    if (c2_player_1 != null) {
+                        try { c2_player_1.release(); } catch (Throwable ignored) {}
+                        c2_player_1 = null;
+                    }
+                    if (previewRotator0 != null) {
+                        try { previewRotator0.stop(); } catch (Throwable ignored) {}
+                        previewRotator0 = null;
+                    }
+                    if (previewRotator1 != null) {
+                        try { previewRotator1.stop(); } catch (Throwable ignored) {}
+                        previewRotator1 = null;
+                    }
+                    c2_preview_Surfcae_1 = null;
+                    c2_reader_Surfcae_1 = null;
+                    c2_reader_Surfcae = null;
+                    c2_preview_Surfcae = null;
+                    reader0Decoding = null;
+                    reader1Decoding = null;
+                    synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
+                    synchronized (readerDecoders) {
+                        for (VideoToFrames v : readerDecoders.values()) {
+                            try { v.stopDecode(); } catch (Throwable ignored) {}
                         }
-                    });
+                        readerDecoders.clear();
+                    }
+                    preview0Playing = null;
+                    preview1Playing = null;
+                    is_first_hook_build = true;
                 }
+                
 
-
-                    XposedHelpers.findAndHookMethod(devCls, "createConstrainedHighSpeedCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            super.beforeHookedMethod(param);
-                            if (param.args[0] != null && !isModuleDisabled()) {
-                                param.args[0] = Arrays.asList(c2_virtual_surface);
-                                
-                                if (param.args[1] != null) {
-                                    process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
-                                }
-                            }
-                        }
-                    });
-
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSession", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            super.beforeHookedMethod(param);
-                            if (param.args[1] != null && !isModuleDisabled()) {
-                                param.args[1] = Arrays.asList(c2_virtual_surface);
-                                
-                                if (param.args[2] != null) {
-                                    process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
-                                }
-                            }
-                        }
-                    });
-                }
-
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSessionByConfigurations", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            super.beforeHookedMethod(param);
-                            if (param.args[1] != null && !isModuleDisabled()) {
-                                outputConfiguration = new OutputConfiguration(c2_virtual_surface);
-                                param.args[0] = Arrays.asList(outputConfiguration);
-                                
-                                if (param.args[2] != null) {
-                                    process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
-                                }
-                            }
-                        }
-                    });
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", SessionConfiguration.class, new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                            super.beforeHookedMethod(param);
-                            if (param.args[0] != null && !isModuleDisabled()) {
-                                
-                                sessionConfiguration = (SessionConfiguration) param.args[0];
-                                outputConfiguration = new OutputConfiguration(c2_virtual_surface);
-                                fake_sessionConfiguration = new SessionConfiguration(sessionConfiguration.getSessionType(),
-                                        Arrays.asList(outputConfiguration),
-                                        sessionConfiguration.getExecutor(),
-                                        sessionConfiguration.getStateCallback());
-                                param.args[0] = fake_sessionConfiguration;
-                                process_camera2Session_callback(sessionConfiguration.getStateCallback());
-                            }
-                        }
-                    });
-                }
             }
         });
-
 
         XposedHelpers.findAndHookMethod(hooked_class, "onError", CameraDevice.class, int.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                
+                // Only swallow hardware errors caused by backgrounding or screen lock;
+                // let real foreground camera errors propagate so target app state stays consistent.
+                boolean bgOrLocked = ScreenKeepAwake.isBackgroundOrLocked(toast_content);
+                if (bgOrLocked && !isModuleDisabled() && (hasActiveVirtualVideo() || hasValidReaderSurface())) {
+                    MediaSyncClock.markBackgroundInterrupted();
+                    param.setResult(null);
+                } else if (param.args[0] != null && param.args[0] == activeCameraDevice) {
+                    activeCameraDevice = null;
+                    stopAllPlayers();
+                }
             }
-
         });
-
 
         XposedHelpers.findAndHookMethod(hooked_class, "onDisconnected", CameraDevice.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                
+                // Only swallow Android cameraserver background/lock-screen revocation;
+                // let foreground disconnects propagate cleanly.
+                boolean bgOrLocked = ScreenKeepAwake.isBackgroundOrLocked(toast_content);
+                if (bgOrLocked && !isModuleDisabled() && (hasActiveVirtualVideo() || hasValidReaderSurface())) {
+                    MediaSyncClock.markBackgroundInterrupted();
+                    param.setResult(null);
+                } else if (param.args[0] != null && param.args[0] == activeCameraDevice) {
+                    activeCameraDevice = null;
+                    stopAllPlayers();
+                }
             }
-
         });
+    }
 
+    private void installCameraDeviceHooksOnce(Class<?> devCls) {
+        if (devCls == null || !hookedCameraDeviceClasses.add(devCls)) {
+            return;
+        }
+        try {
+            XposedHelpers.findAndHookMethod(devCls, "close", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
+                    if (paramd.thisObject != null && paramd.thisObject == activeCameraDevice) {
+                        activeCameraDevice = null;
+                        boolean bgOrLocked = ScreenKeepAwake.isBackgroundOrLocked(toast_content);
+                        if (bgOrLocked && !isModuleDisabled()) {
+                            MediaSyncClock.markBackgroundInterrupted();
+                            if (hasValidReaderSurface() && hasActiveVirtualVideo()) {
+                                // Accidental background/lock: hardware camera closed but ImageReader
+                                // is still alive; keep VideoToFrames + audio running seamlessly!
+                                need_recreate = true;
+                                is_first_hook_build = true;
+                                return;
+                            }
+                        } else {
+                            MediaSyncClock.clearBackgroundInterrupted();
+                        }
+                        stopAllPlayers();
+                        c2_preview_Surfcae_1 = null;
+                        c2_reader_Surfcae_1 = null;
+                        c2_reader_Surfcae = null;
+                        c2_preview_Surfcae = null;
+                        synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
+                        need_recreate = true;
+                        is_first_hook_build = true;
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
 
+        try {
+            XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
+                    if (paramd.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                        paramd.args[0] = Arrays.asList(create_virtual_surface());
+                        if (paramd.args[1] != null) {
+                            process_camera2Session_callback((CameraCaptureSession.StateCallback) paramd.args[1]);
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                XposedHelpers.findAndHookMethod(devCls, "createCaptureSessionByOutputConfigurations", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        super.beforeHookedMethod(param);
+                        if (param.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                            outputConfiguration = new OutputConfiguration(create_virtual_surface());
+                            param.args[0] = Arrays.asList(outputConfiguration);
+                            if (param.args[1] != null) {
+                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(devCls, "createConstrainedHighSpeedCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                    super.beforeHookedMethod(param);
+                    if (param.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                        param.args[0] = Arrays.asList(create_virtual_surface());
+                        if (param.args[1] != null) {
+                            process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
+                        }
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            try {
+                XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSession", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        super.beforeHookedMethod(param);
+                        if (param.args[1] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                            param.args[1] = Arrays.asList(create_virtual_surface());
+                            if (param.args[2] != null) {
+                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                XposedHelpers.findAndHookMethod(devCls, "createReprocessableCaptureSessionByConfigurations", InputConfiguration.class, List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        super.beforeHookedMethod(param);
+                        if (param.args[1] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                            outputConfiguration = new OutputConfiguration(create_virtual_surface());
+                            param.args[1] = Arrays.asList(outputConfiguration);
+                            if (param.args[2] != null) {
+                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
+                            }
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", SessionConfiguration.class, new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                        super.beforeHookedMethod(param);
+                        if (param.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
+                            sessionConfiguration = (SessionConfiguration) param.args[0];
+                            outputConfiguration = new OutputConfiguration(create_virtual_surface());
+                            fake_sessionConfiguration = new SessionConfiguration(sessionConfiguration.getSessionType(),
+                                    Arrays.asList(outputConfiguration),
+                                    sessionConfiguration.getExecutor(),
+                                    sessionConfiguration.getStateCallback());
+                            param.args[0] = fake_sessionConfiguration;
+                            process_camera2Session_callback(sessionConfiguration.getStateCallback());
+                        }
+                    }
+                });
+            } catch (Throwable ignored) {}
+        }
     }
 
     private void process_a_shot_jpeg(XC_MethodHook.MethodHookParam param, int index) {
@@ -1691,35 +1949,33 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
     private void process_callback(XC_MethodHook.MethodHookParam param) {
-        Class preview_cb_class = param.args[0].getClass();
-        int need_stop = 0;
-        if (VcamConfig.isDisabled()) {
-            need_stop = 1;
+        Class<?> preview_cb_class = param.args[0].getClass();
+        if (!hookedPreviewCallbackClasses.add(preview_cb_class)) {
+            return;
         }
-        File file = new File(video_path + "virtual.mp4");
-        if (!file.exists()) {
-            need_stop = 1;
-        }
-        int finalNeed_stop = need_stop;
         XposedHelpers.findAndHookMethod(preview_cb_class, "onPreviewFrame", byte[].class, android.hardware.Camera.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
+                if (paramd.args[0] == null || paramd.args[1] == null) return;
+                if (VcamConfig.isDisabled() || !new File(video_path + "virtual.mp4").exists()) {
+                    return;
+                }
                 Camera localcam = (android.hardware.Camera) paramd.args[1];
+                byte[] dst = (byte[]) paramd.args[0];
                 if (localcam.equals(camera_onPreviewFrame)) {
-                    while (data_buffer == null) {
+                    byte[] src = data_buffer;
+                    if (src != null && src.length > 1) {
+                        System.arraycopy(src, 0, dst, 0, Math.min(src.length, dst.length));
                     }
-                    System.arraycopy(data_buffer, 0, paramd.args[0], 0, Math.min(data_buffer.length, ((byte[]) paramd.args[0]).length));
                 } else {
                     camera_callback_calss = preview_cb_class;
-                    camera_onPreviewFrame = (android.hardware.Camera) paramd.args[1];
-                    mwidth = camera_onPreviewFrame.getParameters().getPreviewSize().width;
-                    mhight = camera_onPreviewFrame.getParameters().getPreviewSize().height;
-                    int frame_Rate = camera_onPreviewFrame.getParameters().getPreviewFrameRate();
-                    if (finalNeed_stop == 1) {
-                        return;
-                    }
+                    camera_onPreviewFrame = localcam;
+                    try {
+                        mwidth = camera_onPreviewFrame.getParameters().getPreviewSize().width;
+                        mhight = camera_onPreviewFrame.getParameters().getPreviewSize().height;
+                    } catch (Throwable ignored) {}
                     if (hw_decode_obj != null) {
-                        hw_decode_obj.stopDecode();
+                        try { hw_decode_obj.stopDecode(); } catch (Throwable ignored) {}
                     }
                     long startUs = prepareVideoSessionStart();
                     hw_decode_obj = new VideoToFrames();
@@ -1728,14 +1984,14 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     hw_decode_obj.decode(video_path + "virtual.mp4");
                     LocalSoundPlayer.onVideoStarted();
                     ScreenKeepAwake.onVideoStarted();
-                    while (data_buffer == null) {
+                    PlaybackOverlay.onVideoStarted();
+                    byte[] src = data_buffer;
+                    if (src != null && src.length > 1) {
+                        System.arraycopy(src, 0, dst, 0, Math.min(src.length, dst.length));
                     }
-                    System.arraycopy(data_buffer, 0, paramd.args[0], 0, Math.min(data_buffer.length, ((byte[]) paramd.args[0]).length));
                 }
-
             }
         });
-
     }
 
     private void process_camera2Session_callback(CameraCaptureSession.StateCallback callback_calss){

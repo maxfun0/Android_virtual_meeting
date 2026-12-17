@@ -73,8 +73,19 @@ public class AudioInjector {
     private static int seenResetSeq = 0;
 
     private static volatile boolean loggedFirstRead = false;
+    private static volatile boolean nativeReady = false;
 
     public static native void nativeInit();
+    public static native void nativeSetMicActive(boolean active);
+
+    public static void updateNativeMicActive(boolean active) {
+        if (nativeReady) {
+            try {
+                nativeSetMicActive(active);
+            } catch (Throwable ignored) {
+            }
+        }
+    }
 
     public static void logInfo(String msg) {
         Log.i(TAG, msg);
@@ -178,6 +189,8 @@ public class AudioInjector {
         if (loaded) {
             try {
                 nativeInit();
+                nativeReady = true;
+                updateNativeMicActive(VcamConfig.isMicEnabled() && VcamConfig.hasVideo());
                 logInfo("nativeInit ok in " + proc);
             } catch (Throwable t) {
                 logInfo("nativeInit failed: " + t);
@@ -191,12 +204,14 @@ public class AudioInjector {
         if (ctx != null) {
             appContext = ctx.getApplicationContext();
             VcamConfig.init(appContext);
+            updateNativeMicActive(isMicInjectEnabled() && hasVideoWithAudio());
             logInfo("initContext ok, micEnabled=" + isMicInjectEnabled()
                     + " hasVideo=" + hasVideoWithAudio());
         }
     }
 
     public static void onMicSwitchChanged(boolean enabled) {
+        updateNativeMicActive(enabled && hasVideoWithAudio());
         logInfo("mic switch -> " + (enabled ? "ON (inject virtual.mp4)" : "OFF (passthrough real mic)"));
         if (!enabled && running) {
             stopLocked();
@@ -742,6 +757,9 @@ public class AudioInjector {
                         ? format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
                 sourcePcmEncoding = format.containsKey(MediaFormat.KEY_PCM_ENCODING)
                         ? format.getInteger(MediaFormat.KEY_PCM_ENCODING) : AudioFormat.ENCODING_PCM_16BIT;
+                if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                    MediaSyncClock.setDurationUs(format.getLong(MediaFormat.KEY_DURATION));
+                }
                 String mime = format.getString(MediaFormat.KEY_MIME);
                 logInfo("audio track: " + mime + " " + sourceSampleRate
                         + "Hz ch=" + sourceChannels + " -> " + targetSampleRate + "Hz ch=" + targetChannels);
@@ -752,29 +770,33 @@ public class AudioInjector {
                 decoder.start();
 
                 // Align initial audio start position:
-                // 1) If video is actively running, snap to live video PTS for lip-sync.
-                // 2) Else if "继续上次进度播放" is ON, resume from saved progress.
+                // 1) If playback already reached EOF on the current video session, stay silent until seek/reopen.
+                // 2) Else if video is actively running, snap to live video PTS for lip-sync.
+                // 3) Else if "继续上次进度播放" is ON, resume from saved progress.
                 long skipUntilUs = -1L;
-                long recentVidUs = MediaSyncClock.getRecentVideoPtsUs();
-                long initialTargetUs = 0L;
-                if (recentVidUs > 150_000L) {
-                    initialTargetUs = recentVidUs + 30_000L;
-                } else if (VcamConfig.isResumeProgress()) {
-                    long savedUs = MediaSyncClock.getResumeStartUs();
-                    if (savedUs > 150_000L) {
-                        initialTargetUs = savedUs;
+                boolean startCompleted = MediaSyncClock.isPlaybackCompleted();
+                if (!startCompleted) {
+                    long recentVidUs = MediaSyncClock.getRecentVideoPtsUs();
+                    long initialTargetUs = 0L;
+                    if (recentVidUs > 150_000L) {
+                        initialTargetUs = recentVidUs + 30_000L;
+                    } else if (VcamConfig.isResumeProgress()) {
+                        long savedUs = MediaSyncClock.getResumeStartUs();
+                        if (savedUs > 150_000L) {
+                            initialTargetUs = savedUs;
+                        }
                     }
-                }
-                if (initialTargetUs > 150_000L) {
-                    extractor.seekTo(initialTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-                    skipUntilUs = initialTargetUs;
-                    logInfo("sync audio start to " + (initialTargetUs / 1000) + "ms");
+                    if (initialTargetUs > 150_000L) {
+                        extractor.seekTo(initialTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                        skipUntilUs = initialTargetUs;
+                        logInfo("sync audio start to " + (initialTargetUs / 1000) + "ms");
+                    }
                 }
 
                 dsp.resetState();
                 MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-                boolean inputEOS = false;
-                boolean outputEOS = false;
+                boolean inputEOS = startCompleted;
+                boolean outputEOS = startCompleted;
                 int bytesPerSec = Math.max(1, targetSampleRate * targetChannels * 2);
                 int chunkBytes = Math.max(320, (targetSampleRate / 100) * 2 * targetChannels);
 
@@ -786,6 +808,7 @@ public class AudioInjector {
                         resetRequested = false;
                         pcmQueue.clear();
                         resetSeq.incrementAndGet();
+                        MediaSyncClock.clearPlaybackCompleted();
                         if (targetSeekUs > 150_000L) {
                             extractor.seekTo(targetSeekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
                             skipUntilUs = targetSeekUs;
@@ -798,6 +821,12 @@ public class AudioInjector {
                         loopEpoch++;
                         inputEOS = false;
                         outputEOS = false;
+                    }
+
+                    if (outputEOS) {
+                        // Already finished playing; idle silently until a new session calls seekToUs()
+                        Thread.sleep(100);
+                        continue;
                     }
 
                     if (!inputEOS) {
@@ -868,13 +897,17 @@ public class AudioInjector {
                         decoder.releaseOutputBuffer(outId, false);
 
                         if (outputEOS && running) {
-                            // Seamless loop without closing codec
-                            extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
-                            decoder.flush();
-                            dsp.resetState();
-                            loopEpoch++;
-                            inputEOS = false;
-                            outputEOS = false;
+                            // Do NOT loop: wait for queued PCM chunks to finish playing, then stay silent
+                            while (running && !resetRequested && !pcmQueue.isEmpty()) {
+                                Thread.sleep(20);
+                            }
+                            if (running && !resetRequested) {
+                                MediaSyncClock.onAudioStopped();
+                                if (MediaSyncClock.getRecentVideoPtsUs() < 0L) {
+                                    MediaSyncClock.onPlaybackCompleted();
+                                }
+                                logInfo("audio playback reached end (no loop)");
+                            }
                         }
                     }
                 }

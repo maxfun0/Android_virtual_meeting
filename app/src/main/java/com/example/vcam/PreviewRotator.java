@@ -57,9 +57,18 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
     }
 
     private void run() {
+        try {
+            runInternal();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void runInternal() {
+        if (target == null || !target.isValid()) return;
         EGLDisplay display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY);
+        if (display == null || display == EGL14.EGL_NO_DISPLAY) return;
         int[] version = new int[2];
-        EGL14.eglInitialize(display, version, 0, version, 1);
+        if (!EGL14.eglInitialize(display, version, 0, version, 1)) return;
         int[] configAttribs = {
                 EGL14.EGL_RED_SIZE, 8, EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8, EGL14.EGL_ALPHA_SIZE, 8,
@@ -67,12 +76,16 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
                 EGL14.EGL_NONE};
         EGLConfig[] configs = new EGLConfig[1];
         int[] numConfigs = new int[1];
-        EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0);
+        if (!EGL14.eglChooseConfig(display, configAttribs, 0, configs, 0, 1, numConfigs, 0)
+                || numConfigs[0] <= 0 || configs[0] == null) {
+            EGL14.eglTerminate(display);
+            return;
+        }
         int[] contextAttribs = {EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE};
         EGLContext context = EGL14.eglCreateContext(display, configs[0],
                 EGL14.EGL_NO_CONTEXT, contextAttribs, 0);
         int[] surfaceAttribs = {EGL14.EGL_NONE};
-        if (target == null || !target.isValid() || configs[0] == null) {
+        if (context == null || context == EGL14.EGL_NO_CONTEXT || !target.isValid()) {
             if (context != null && context != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglDestroyContext(display, context);
             }
@@ -118,7 +131,7 @@ public class PreviewRotator implements SurfaceTexture.OnFrameAvailableListener {
             });
             player.setSurface(input);
             if (silent) player.setVolume(0, 0);
-            player.setLooping(true);
+            player.setLooping(false);
             player.setDataSource(path);
             player.prepare();
             long syncMs = MediaSyncClock.getCurrentPositionUs() / 1000L;

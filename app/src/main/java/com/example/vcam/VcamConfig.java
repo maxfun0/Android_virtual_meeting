@@ -18,7 +18,7 @@ import de.robv.android.xposed.XposedHelpers;
 
 /**
  * Centralized cross-process configuration cache for hooked target apps.
- * Reads all switch flags exclusively from OutProvider ("getFlags") backed by
+ * Reads and updates switch flags exclusively via OutProvider backed by
  * SharedPreferences in the VCAM module app — no .jpg flag files are used.
  */
 public class VcamConfig {
@@ -41,6 +41,10 @@ public class VcamConfig {
     private static volatile long lastRefreshMs = 0;
     private static volatile long lastSaveMs = 0;
     private static volatile boolean disabled = false;
+    private static volatile boolean rawPlaySound = false;
+    private static volatile boolean rawMicEnabled = false;
+    private static volatile boolean rawSensorLand = false;
+
     private static volatile boolean playSound = false;
     private static volatile boolean micEnabled = false;
     private static volatile boolean sensorLand = false;
@@ -119,6 +123,52 @@ public class VcamConfig {
         scheduleAsyncRefresh(false);
     }
 
+    /**
+     * One-tap temporary disable / restore triggered directly from the in-app floating pill.
+     * Applies immediately in-memory and persists to OutProvider asynchronously.
+     */
+    public static void setDisabledFromOverlay(boolean newDisabled) {
+        boolean prevDisabled = disabled;
+        boolean prevMic = micEnabled;
+        boolean prevPlaySound = playSound;
+
+        disabled = newDisabled;
+        boolean active = !newDisabled && hasVideo;
+        playSound = active && rawPlaySound;
+        sensorLand = active && rawSensorLand;
+        micEnabled = active && rawMicEnabled;
+        AudioInjector.updateNativeMicActive(micEnabled);
+        lastRefreshMs = System.currentTimeMillis();
+
+        if (prevMic != micEnabled) {
+            AudioInjector.onMicSwitchChanged(micEnabled);
+        }
+        if (prevPlaySound != playSound) {
+            LocalSoundPlayer.onPlaySoundChanged(playSound);
+        }
+        if (prevDisabled != newDisabled) {
+            if (newDisabled) {
+                HookMain.onModuleTemporarilyDisabled(true);
+            } else {
+                HookMain.onModuleReenabledFromOverlay();
+            }
+        }
+
+        try {
+            refreshExecutor.execute(() -> {
+                Context ctx = getContext();
+                if (ctx == null) return;
+                try {
+                    Bundle extras = new Bundle();
+                    extras.putBoolean(OutProvider.KEY_DISABLED, newDisabled);
+                    ctx.getContentResolver().call(PROVIDER_URI, "setDisabled", null, extras);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void doRefreshSync() {
         lastRefreshMs = System.currentTimeMillis();
         Context ctx = getContext();
@@ -137,18 +187,27 @@ public class VcamConfig {
                 }
                 disabled = dis;
                 hasVideo = hv;
-                boolean active = !dis && hv;
-                boolean ps = active && b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
-                playSound = ps;
-                sensorLand = active && b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
+                rawPlaySound = b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
+                rawSensorLand = b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
+                rawMicEnabled = b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
                 resumeProgress = b.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false);
                 savedProgressUs = Math.max(0L, b.getLong(OutProvider.KEY_SAVED_POS_US, 0L));
-                boolean mic = active && b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
+
+                boolean active = !dis && hv;
+                boolean ps = active && rawPlaySound;
+                playSound = ps;
+                sensorLand = active && rawSensorLand;
+                boolean mic = active && rawMicEnabled;
                 micEnabled = mic;
+                AudioInjector.updateNativeMicActive(mic);
 
                 if (initialized) {
-                    if (prevDisabled != dis && dis) {
-                        ScreenKeepAwake.onVideoStopped();
+                    if (prevDisabled != dis) {
+                        if (dis) {
+                            HookMain.onModuleTemporarilyDisabled(PlaybackOverlay.isPinnedDisabled());
+                        } else {
+                            PlaybackOverlay.onExternalReenabled();
+                        }
                     }
                     if (prevMic != mic) {
                         AudioInjector.onMicSwitchChanged(mic);
