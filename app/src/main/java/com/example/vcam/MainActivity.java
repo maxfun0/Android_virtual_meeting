@@ -23,6 +23,7 @@ import android.provider.DocumentsContract;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
@@ -434,6 +435,7 @@ public class MainActivity extends Activity {
                     pendingSeekMs = 0;
                 }
                 previewPlayer.start();
+                setPreviewKeepScreenOn(true);
                 updatePreviewTransform();
                 video_thumb.setVisibility(View.GONE);
                 preview_play_overlay.setVisibility(View.GONE);
@@ -482,6 +484,7 @@ public class MainActivity extends Activity {
                 pendingSeekMs = 0;
                 updatePreviewTransform();
                 readyMp.start();
+                setPreviewKeepScreenOn(true);
                 video_thumb.setVisibility(View.GONE);
                 preview_play_overlay.setVisibility(View.GONE);
                 preview_play_btn.setText("暂停");
@@ -508,7 +511,21 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void setPreviewKeepScreenOn(boolean keep) {
+        try {
+            if (keep) {
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Throwable ignored) {}
+        if (preview_texture_view != null) {
+            preview_texture_view.setKeepScreenOn(keep);
+        }
+    }
+
     private void pausePreviewPlayback() {
+        setPreviewKeepScreenOn(false);
         uiHandler.removeCallbacks(previewProgressTicker);
         pendingStartPreview = false;
         if (previewPlayer != null && previewPrepared) {
@@ -526,6 +543,7 @@ public class MainActivity extends Activity {
     }
 
     private void releasePreviewPlayer() {
+        setPreviewKeepScreenOn(false);
         uiHandler.removeCallbacks(previewProgressTicker);
         pendingStartPreview = false;
         pendingSeekMs = 0;

@@ -147,6 +147,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         // Controlled via VcamConfig (OutProvider -> SharedPreferences), no .jpg flags.
         if (!BuildConfig.APPLICATION_ID.equals(lpparam.packageName)) {
             AudioInjector.loadNativeOnce(modulePath, lpparam.packageName);
+            ScreenKeepAwake.installHooks(lpparam.classLoader);
         }
         hookAudioRecord(lpparam.classLoader);
 
@@ -394,6 +395,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 videoSessionPrepared = false;
                 final long c1StartUs = prepareVideoSessionStart();
                 LocalSoundPlayer.onVideoStarted();
+                ScreenKeepAwake.onVideoStarted();
                 start_preview_camera = (Camera) param.thisObject;
                 if (ori_holder != null) {
 
@@ -467,6 +469,22 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
             }
         });
+
+        try {
+            XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "release", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    Object cam = param.thisObject;
+                    if (cam != null && (cam.equals(origin_preview_camera)
+                            || cam.equals(start_preview_camera)
+                            || cam.equals(camera_onPreviewFrame)
+                            || cam.equals(mcamera1))) {
+                        LocalSoundPlayer.onVideoStopped();
+                        ScreenKeepAwake.onVideoStopped();
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
 
         XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "setPreviewDisplay", SurfaceHolder.class, new XC_MethodHook() {
             @Override
@@ -607,6 +625,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         && readerDecoders.isEmpty()) {
                     videoSessionPrepared = false;
                     LocalSoundPlayer.onVideoStopped();
+                    ScreenKeepAwake.onVideoStopped();
                 }
 
                 
@@ -1175,6 +1194,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         if (previewRotator0 != null) { previewRotator0.stop(); previewRotator0 = null; }
         if (previewRotator1 != null) { previewRotator1.stop(); previewRotator1 = null; }
         LocalSoundPlayer.onVideoStopped();
+        ScreenKeepAwake.onVideoStopped();
     }
 
 
@@ -1358,6 +1378,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
         if (newDecoderStarted || reader0Decoding != null || preview0Playing != null) {
             LocalSoundPlayer.onVideoStarted();
+            ScreenKeepAwake.onVideoStarted();
         }
     }
 
@@ -1706,6 +1727,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     hw_decode_obj.setStartPositionUs(startUs);
                     hw_decode_obj.decode(video_path + "virtual.mp4");
                     LocalSoundPlayer.onVideoStarted();
+                    ScreenKeepAwake.onVideoStarted();
                     while (data_buffer == null) {
                     }
                     System.arraycopy(data_buffer, 0, paramd.args[0], 0, Math.min(data_buffer.length, ((byte[]) paramd.args[0]).length));

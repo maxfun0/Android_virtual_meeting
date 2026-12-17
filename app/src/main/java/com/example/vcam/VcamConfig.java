@@ -124,6 +124,7 @@ public class VcamConfig {
         Context ctx = getContext();
         if (ctx == null) return;
 
+        boolean prevDisabled = disabled;
         boolean prevMic = micEnabled;
         boolean prevPlaySound = playSound;
         try {
@@ -146,6 +147,9 @@ public class VcamConfig {
                 micEnabled = mic;
 
                 if (initialized) {
+                    if (prevDisabled != dis && dis) {
+                        ScreenKeepAwake.onVideoStopped();
+                    }
                     if (prevMic != mic) {
                         AudioInjector.onMicSwitchChanged(mic);
                     }

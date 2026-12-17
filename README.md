@@ -1,6 +1,6 @@
-# android_virtual_cam（4.45）
+# android_virtual_cam（4.46）
 
-基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.45（versionCode 73）**。  
+基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.46（versionCode 74）**。  
 包名 `com.example.vcam`，compileSdk 31，targetSdk 35，minSdk 21，AGP 7.1.0，Gradle 7.2，JDK 11，NDK/CMake + ShadowHook (`arm64-v8a`)。
 
 ## 主要功能
@@ -15,6 +15,7 @@
 3. **虚拟摄像头替换（Camera1 / Camera2）**
    - 支持 **「传感器伪装横屏」** 方向修正与本地预览反旋转补偿（`PreviewRotator` + 视图旋转补偿）：竖持手机时对方画面方向正常，本地预览同步适配；开启 **「临时关闭模块」** 或未导入视频时自动失效并复位预览视图。
    - 安全挂钩 `CameraDevice.close()`，目标应用关闭摄像头时自动释放解码器与本地音频并保存进度。
+   - 新增 **开启视频自动防熄屏（`ScreenKeepAwake`）**：目标应用开启虚拟视频（以及模块内预览播放视频）期间自动保持屏幕常亮并防止目标应用清除常亮标志，避免自动熄屏导致摄像头中断；关闭视频或开启「临时关闭模块」后自动恢复系统正常熄屏。
 4. **本地外放视频声音（`LocalSoundPlayer`）**
    - 独立本地音频播放通道，兼容仅使用 Camera2 `ImageReader` 采集的会议软件（如腾讯会议），开启 **「播放视频声音」** 后可直接在本机扬声器/耳机听到视频声音，支持会议中实时热开关。
 5. **虚拟麦克风音频注入（Native + Java 四路覆盖）**
