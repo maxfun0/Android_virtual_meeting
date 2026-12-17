@@ -60,6 +60,7 @@ public class PlaybackOverlay {
     private static volatile WeakReference<Activity> currentActivityRef = null;
     private static volatile WeakReference<LinearLayout> hudRootRef = null;
     private static volatile WeakReference<TextView> statusViewRef = null;
+    private static volatile WeakReference<TextView> rotateBtnRef = null;
     private static volatile WeakReference<TextView> toggleBtnRef = null;
     private static volatile WeakReference<TextView> closeBtnRef = null;
     private static volatile WeakReference<View> watchedDecorRef = null;
@@ -299,6 +300,12 @@ public class PlaybackOverlay {
         MAIN.post(PlaybackOverlay::hideOnMainThread);
     }
 
+    private static void onToggleRotateClicked() {
+        boolean next = !VcamConfig.isPreviewRotate();
+        VcamConfig.setPreviewRotateFromOverlay(next);
+        updateUiOnMainThread();
+    }
+
     private static void onToggleDisableClicked() {
         boolean nowDisabled = !VcamConfig.isDisabled();
         MAIN.removeCallbacks(pendingStopHide);
@@ -337,13 +344,15 @@ public class PlaybackOverlay {
         if (root == null) return;
 
         TextView statusTv = statusViewRef != null ? statusViewRef.get() : null;
+        TextView rotateBtn = rotateBtnRef != null ? rotateBtnRef.get() : null;
         TextView toggleBtn = toggleBtnRef != null ? toggleBtnRef.get() : null;
         TextView closeBtn = closeBtnRef != null ? closeBtnRef.get() : null;
-        if (statusTv == null || toggleBtn == null || closeBtn == null) return;
+        if (statusTv == null || rotateBtn == null || toggleBtn == null || closeBtn == null) return;
 
         if (isDisabled) {
             statusTv.setText("⏸ 已临时关闭");
             statusTv.setTextColor(Color.parseColor("#CBD5E1"));
+            rotateBtn.setVisibility(View.GONE);
             toggleBtn.setText("恢复");
             toggleBtn.setTextColor(Color.parseColor("#86EFAC"));
             styleActionBadge(a, toggleBtn, "#4422C55E", "#7786EFAC");
@@ -366,6 +375,16 @@ public class PlaybackOverlay {
                 statusTv.setTextColor(Color.WHITE);
             }
             statusTv.setText(label);
+            if (VcamConfig.isSensorLand()) {
+                boolean rotOn = VcamConfig.isPreviewRotate();
+                rotateBtn.setVisibility(View.VISIBLE);
+                rotateBtn.setText(rotOn ? "↻开" : "↻关");
+                rotateBtn.setTextColor(Color.parseColor(rotOn ? "#93C5FD" : "#CBD5E1"));
+                styleActionBadge(a, rotateBtn, rotOn ? "#443B82F6" : "#3364748B",
+                        rotOn ? "#7793C5FD" : "#55CBD5E1");
+            } else {
+                rotateBtn.setVisibility(View.GONE);
+            }
             toggleBtn.setText("临时关闭");
             toggleBtn.setTextColor(Color.parseColor("#FCA5A5"));
             styleActionBadge(a, toggleBtn, "#44EF4444", "#77FCA5A5");
@@ -490,6 +509,18 @@ public class PlaybackOverlay {
         divider.setBackgroundColor(Color.parseColor("#44FFFFFF"));
         box.addView(divider, divLp);
 
+        TextView rotateBtn = new TextView(a);
+        rotateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+        rotateBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        rotateBtn.setSingleLine(true);
+        LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rotLp.rightMargin = dp(a, 5);
+        rotateBtn.setPadding(dp(a, 7), dp(a, 3), dp(a, 7), dp(a, 3));
+        rotateBtn.setVisibility(View.GONE);
+        rotateBtn.setOnClickListener(v -> onToggleRotateClicked());
+        box.addView(rotateBtn, rotLp);
+
         TextView toggleBtn = new TextView(a);
         toggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         toggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
@@ -563,6 +594,7 @@ public class PlaybackOverlay {
         statusTv.setOnTouchListener(dragListener);
 
         statusViewRef = new WeakReference<>(statusTv);
+        rotateBtnRef = new WeakReference<>(rotateBtn);
         toggleBtnRef = new WeakReference<>(toggleBtn);
         closeBtnRef = new WeakReference<>(closeBtn);
         return box;
@@ -586,6 +618,7 @@ public class PlaybackOverlay {
         LinearLayout root = hudRootRef != null ? hudRootRef.get() : null;
         hudRootRef = null;
         statusViewRef = null;
+        rotateBtnRef = null;
         toggleBtnRef = null;
         closeBtnRef = null;
         if (root != null) {

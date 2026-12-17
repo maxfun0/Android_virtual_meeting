@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
     private Switch disable_switch;
     private Switch play_sound_switch;
     private Switch mic_audio_switch;
+    private boolean syncingSwitches = false;
     private TextView video_status;
     private ImageView video_thumb;
 
@@ -232,23 +233,23 @@ public class MainActivity extends Activity {
         setupPreviewPlayerUi();
 
         resume_progress_switch.setOnCheckedChangeListener((btn, b) -> {
-            if (!btn.isPressed()) return;
+            if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_RESUME_PROGRESS, b);
             Toast.makeText(this, b ? "开启视频时将从上次进度继续播放" : "开启视频时将每次从头播放",
                     Toast.LENGTH_SHORT).show();
         });
 
         sensor_land_switch.setOnCheckedChangeListener((btn, b) -> {
-            if (!btn.isPressed()) return;
+            if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_SENSOR_LAND, b);
             Toast.makeText(this, b ? "已开启传感器伪装横屏（仅开摄像头时生效）" : "已关闭传感器伪装横屏",
                     Toast.LENGTH_SHORT).show();
         });
 
         preview_rotate_switch.setOnCheckedChangeListener((btn, b) -> {
-            if (!btn.isPressed()) return;
+            if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_PREVIEW_ROTATE, b);
-            Toast.makeText(this, b ? "已开启本地预览反旋转（看共享屏幕建议关闭）" : "已关闭本地预览反旋转",
+            Toast.makeText(this, b ? "已开启本地预览反旋转（悬浮窗可一键开关）" : "已关闭本地预览反旋转",
                     Toast.LENGTH_SHORT).show();
         });
 
@@ -281,24 +282,21 @@ public class MainActivity extends Activity {
         });
 
         disable_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                setPrefFlag(OutProvider.KEY_DISABLED, b);
-                sync_statue_with_prefs();
-            }
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_DISABLED, b);
+            sync_statue_with_prefs();
         });
 
         play_sound_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                setPrefFlag(OutProvider.KEY_PLAY_SOUND, b);
-                sync_statue_with_prefs();
-            }
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_PLAY_SOUND, b);
+            sync_statue_with_prefs();
         });
 
         mic_audio_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (compoundButton.isPressed()) {
-                setPrefFlag(OutProvider.KEY_MIC_ENABLED, b);
-                sync_statue_with_prefs();
-            }
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_MIC_ENABLED, b);
+            sync_statue_with_prefs();
         });
 
         sync_statue_with_prefs();
@@ -860,11 +858,16 @@ public class MainActivity extends Activity {
 
     private void sync_statue_with_prefs() {
         SharedPreferences sp = prefs();
-        if (resume_progress_switch != null) resume_progress_switch.setChecked(sp.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false));
-        if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
-        if (preview_rotate_switch != null) preview_rotate_switch.setChecked(sp.getBoolean(OutProvider.KEY_PREVIEW_ROTATE, false));
-        if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
-        if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
-        if (mic_audio_switch != null) mic_audio_switch.setChecked(sp.getBoolean(OutProvider.KEY_MIC_ENABLED, false));
+        syncingSwitches = true;
+        try {
+            if (resume_progress_switch != null) resume_progress_switch.setChecked(sp.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false));
+            if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
+            if (preview_rotate_switch != null) preview_rotate_switch.setChecked(sp.getBoolean(OutProvider.KEY_PREVIEW_ROTATE, false));
+            if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
+            if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
+            if (mic_audio_switch != null) mic_audio_switch.setChecked(sp.getBoolean(OutProvider.KEY_MIC_ENABLED, false));
+        } finally {
+            syncingSwitches = false;
+        }
     }
 }

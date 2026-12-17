@@ -104,18 +104,7 @@ public class LocalSoundPlayer {
     }
 
     private static boolean isInCommMode() {
-        try {
-            Context ctx = VcamConfig.getContext();
-            if (ctx != null) {
-                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-                if (am != null) {
-                    int mode = am.getMode();
-                    return mode == AudioManager.MODE_IN_COMMUNICATION
-                            || mode == AudioManager.MODE_IN_CALL;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return false;
+        return AudioInjector.shouldUseCommUsage();
     }
 
     private static void startInternal() {

@@ -107,6 +107,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     // which Activity it scans, it must not start another loop.
     private static java.lang.ref.WeakReference<android.app.Activity> previewScanActivity;
     private static boolean previewScanRunning = false;
+    private static volatile Runnable previewScanNow = null;
+    private static String lastPreviewDiagSig = "";
+    private static int previewDiagCount = 0;
     public static Surface c2_virtual_surface;
     public static SurfaceTexture c2_virtual_surfaceTexture;
     public boolean need_recreate;
@@ -144,6 +147,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private static final java.util.Set<Surface> knownImageReaderSurfaces =
             java.util.Collections.synchronizedSet(
                     java.util.Collections.newSetFromMap(new java.util.WeakHashMap<Surface, Boolean>()));
+    private static final Map<Object, Surface> imageReaderSurfaceMap =
+            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<Object, Surface>());
     private static final Object CAMERA2_PLAY_LOCK = new Object();
     private static final Object VIRTUAL_SURFACE_LOCK = new Object();
     private static final Object SENSOR_WRAP_LOCK = new Object();
@@ -398,6 +403,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 videoSessionPrepared = false;
                 final long c1StartUs = prepareVideoSessionStart();
                 LocalSoundPlayer.onVideoStarted();
+                AudioInjector.onVideoStarted();
                 ScreenKeepAwake.onVideoStarted();
                 PlaybackOverlay.onVideoStarted();
                 start_preview_camera = (Camera) param.thisObject;
@@ -469,25 +475,30 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
         });
 
-        try {
-            XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "release", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    Object cam = param.thisObject;
-                    if (cam != null && (cam.equals(origin_preview_camera)
-                            || cam.equals(start_preview_camera)
-                            || cam.equals(camera_onPreviewFrame)
-                            || cam.equals(mcamera1))) {
+        XC_MethodHook c1StopHook = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam param) {
+                Object cam = param.thisObject;
+                if (cam != null && (cam.equals(origin_preview_camera)
+                        || cam.equals(start_preview_camera)
+                        || cam.equals(camera_onPreviewFrame)
+                        || cam.equals(mcamera1))) {
+                    boolean isRelease = "release".equals(param.method.getName());
+                    if (isRelease) {
                         if (cam.equals(origin_preview_camera)) origin_preview_camera = null;
                         if (cam.equals(start_preview_camera)) start_preview_camera = null;
                         if (cam.equals(camera_onPreviewFrame)) camera_onPreviewFrame = null;
                         if (cam.equals(mcamera1)) mcamera1 = null;
-                        LocalSoundPlayer.onVideoStopped();
-                        ScreenKeepAwake.onVideoStopped();
-                        PlaybackOverlay.onVideoStopped();
                     }
+                    stopCamera1Players();
                 }
-            });
+            }
+        };
+        try {
+            XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "release", c1StopHook);
+        } catch (Throwable ignored) {}
+        try {
+            XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "stopPreview", c1StopHook);
         } catch (Throwable ignored) {}
 
         XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "setPreviewDisplay", SurfaceHolder.class, new XC_MethodHook() {
@@ -646,6 +657,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                 }
                 if (allStopped) {
+                    AudioInjector.onVideoStopped();
                     LocalSoundPlayer.onVideoStopped();
                     ScreenKeepAwake.onVideoStopped();
                     PlaybackOverlay.onVideoStopped();
@@ -739,6 +751,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             return;
                         }
                         knownImageReaderSurfaces.add(s);
+                        if (param.thisObject != null) {
+                            imageReaderSurfaceMap.put(param.thisObject, s);
+                        }
 
                         if (VcamConfig.isDisabled()) return;
                         if (!new File(video_path + "virtual.mp4").exists()) return;
@@ -777,6 +792,59 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         } catch (Throwable ignored) {
         }
 
+        try {
+            XposedHelpers.findAndHookMethod("android.media.ImageReader", lpparam.classLoader, "close", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        if (param.thisObject == null) return;
+                        Surface s = imageReaderSurfaceMap.remove(param.thisObject);
+                        if (s == null) return;
+                        boolean allStopped = false;
+                        synchronized (CAMERA2_PLAY_LOCK) {
+                            boolean touched = false;
+                            if (s.equals(c2_reader_Surfcae)) {
+                                c2_reader_Surfcae = null;
+                                reader0Decoding = null;
+                                if (c2_hw_decode_obj != null) {
+                                    try { c2_hw_decode_obj.stopDecode(); } catch (Throwable ignored) {}
+                                    c2_hw_decode_obj = null;
+                                }
+                                touched = true;
+                            }
+                            if (s.equals(c2_reader_Surfcae_1)) {
+                                c2_reader_Surfcae_1 = null;
+                                reader1Decoding = null;
+                                if (c2_hw_decode_obj_1 != null) {
+                                    try { c2_hw_decode_obj_1.stopDecode(); } catch (Throwable ignored) {}
+                                    c2_hw_decode_obj_1 = null;
+                                }
+                                touched = true;
+                            }
+                            synchronized (c2_reader_surfaces) {
+                                if (c2_reader_surfaces.remove(s)) touched = true;
+                            }
+                            VideoToFrames extraDec = readerDecoders.remove(s);
+                            if (extraDec != null) {
+                                try { extraDec.stopDecode(); } catch (Throwable ignored) {}
+                                touched = true;
+                            }
+                            if (touched && !hasActiveVirtualVideo()) {
+                                videoSessionPrepared = false;
+                                allStopped = true;
+                            }
+                        }
+                        if (allStopped) {
+                            AudioInjector.onVideoStopped();
+                            LocalSoundPlayer.onVideoStopped();
+                            ScreenKeepAwake.onVideoStopped();
+                            PlaybackOverlay.onVideoStopped();
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
+
         XposedHelpers.findAndHookMethod("android.hardware.camera2.CameraCaptureSession.CaptureCallback", lpparam.classLoader, "onCaptureFailed", CameraCaptureSession.class, CaptureRequest.class, CaptureFailure.class,
                 new XC_MethodHook() {
                     @Override
@@ -800,7 +868,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
-                if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
+                if (!AudioInjector.isVideoSessionActive() || !AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int ret = (Integer) resObj;
@@ -826,7 +894,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
-                if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
+                if (!AudioInjector.isVideoSessionActive() || !AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int ret = (Integer) resObj;
@@ -852,7 +920,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
-                if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
+                if (!AudioInjector.isVideoSessionActive() || !AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int ret = (Integer) resObj;
@@ -878,7 +946,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             @Override
             protected void afterHookedMethod(MethodHookParam param) {
                 if (AudioInjector.exitJavaRead() != 0) return;
-                if (!AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
+                if (!AudioInjector.isVideoSessionActive() || !AudioInjector.isMicInjectEnabled() || !AudioInjector.hasVideoWithAudio()) return;
                 Object resObj = param.getResult();
                 if (!(resObj instanceof Integer)) return;
                 int ret = (Integer) resObj;
@@ -1078,71 +1146,140 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
 
 
+    static void triggerPreviewRotationCheck() {
+        Runnable r = previewScanNow;
+        if (r != null) {
+            new android.os.Handler(android.os.Looper.getMainLooper()).post(r);
+        }
+    }
+
     // Opt-in local preview counter-rotation (default OFF via KEY_PREVIEW_ROTATE).
-    // Previously this ran unconditionally whenever sensor_land was enabled and
-    // rotated the largest SurfaceView/TextureView by -90 deg / 1.7x, which also
-    // caught remote shared-screen / PPT views in Tencent Meeting.
+    // Improvements in v4.52:
+    // - CamelCase/token-aware deny-list scoped within ViewPager page boundaries (prevents rotating shared PPTs).
+    // - Scans sibling/descendant TextViews inside the same page container for share-screen markers.
+    // - Positive local-preview matching takes priority over unlabeled candidates.
+    // - Checks getGlobalVisibleRect() so off-screen cached ViewPager pages are ignored.
+    // - Logs candidate metadata once per layout signature to XposedBridge.log ("[VCAM][preview]").
     private void hookPreviewViewRotation(ClassLoader cl) {
         try {
             final java.util.Set<android.view.View> rotatedViews =
                     java.util.Collections.newSetFromMap(new java.util.WeakHashMap<android.view.View, Boolean>());
+            final android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+            final Runnable[] loopHolder = new Runnable[1];
+            final Runnable applyOnce = () -> {
+                boolean active = VcamConfig.isPreviewRotate() && isCameraCurrentlyActive();
+                if (!active && rotatedViews.isEmpty()) return;
+                try {
+                    if (!active) {
+                        restoreRotatedViews(rotatedViews, null);
+                        return;
+                    }
+                    android.app.Activity a = previewScanActivity == null
+                            ? null : previewScanActivity.get();
+                    if (a == null || a.isFinishing() || a.isDestroyed()) return;
+                    android.view.View root = a.getWindow().getDecorView();
+                    if (root == null || root.getWidth() <= 0 || root.getHeight() <= 0) return;
+
+                    java.util.List<android.view.View> views = new java.util.ArrayList<>();
+                    collectPreviewViews(root, views);
+
+                    android.view.View bestLocal = null;
+                    long bestLocalArea = 0;
+                    android.view.View bestFallback = null;
+                    long bestFallbackArea = 0;
+                    StringBuilder diag = new StringBuilder();
+                    android.graphics.Rect vis = new android.graphics.Rect();
+                    int rootArea = Math.max(1, root.getWidth() * root.getHeight());
+
+                    for (android.view.View v : views) {
+                        if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                        if (!v.getGlobalVisibleRect(vis)) continue;
+                        int vw = vis.width();
+                        int vh = vis.height();
+                        if (vw < 80 || vh < 80) continue;
+                        long area = (long) vw * vh;
+
+                        String excludeReason = findShareOrRemoteReason(v, root);
+                        String localReason = (excludeReason == null) ? findLocalPreviewReason(v, root) : null;
+
+                        String tag;
+                        if (excludeReason != null) {
+                            tag = "EXCL(" + excludeReason + ")";
+                        } else if (localReason != null) {
+                            tag = "LOCAL(" + localReason + ")";
+                            if (area > bestLocalArea) {
+                                bestLocalArea = area;
+                                bestLocal = v;
+                            }
+                        } else {
+                            tag = "UNK";
+                            if (area > bestFallbackArea) {
+                                bestFallbackArea = area;
+                                bestFallback = v;
+                            }
+                        }
+
+                        if (diag.length() < 900) {
+                            diag.append("[").append(tag)
+                                .append(" ").append(v.getClass().getSimpleName())
+                                .append(" id=").append(safeResName(v))
+                                .append(" ").append(v.getWidth()).append("x").append(v.getHeight())
+                                .append(" vis=").append(vw).append("x").append(vh)
+                                .append(" pct=").append((area * 100L) / rootArea).append("%")
+                                .append(" p=").append(shortParentChain(v, 4))
+                                .append("]");
+                        }
+                    }
+
+                    android.view.View best = (bestLocal != null) ? bestLocal : bestFallback;
+                    String sig = diag.toString();
+                    if (!sig.isEmpty() && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 20) {
+                        lastPreviewDiagSig = sig;
+                        previewDiagCount++;
+                        try {
+                            XposedBridge.log("[VCAM][preview] orient=" + deviceOrientation
+                                    + " picked=" + (best != null ? safeResName(best) + "/" + best.getClass().getSimpleName() : "none")
+                                    + " mode=" + (bestLocal != null ? "LOCAL" : (bestFallback != null ? "FALLBACK" : "SKIP"))
+                                    + " views=" + sig);
+                        } catch (Throwable ignored) {}
+                    }
+
+                    restoreRotatedViews(rotatedViews, best);
+                    if (best == null) return;
+                    float wantRotation = deviceOrientation == 0 ? -90f
+                            : deviceOrientation == 2 ? 180f : 0f;
+                    float wantScale = deviceOrientation == 0 ? 1.7f : 1f;
+                    if (best.getRotation() != wantRotation
+                            || best.getScaleX() != wantScale
+                            || best.getScaleY() != wantScale
+                            || best.getPivotX() != best.getWidth() / 2f
+                            || best.getPivotY() != best.getHeight() / 2f) {
+                        best.setPivotX(best.getWidth() / 2f);
+                        best.setPivotY(best.getHeight() / 2f);
+                        best.setRotation(wantRotation);
+                        best.setScaleX(wantScale);
+                        best.setScaleY(wantScale);
+                    }
+                    if (wantRotation != 0f || wantScale != 1f) {
+                        rotatedViews.add(best);
+                    } else {
+                        rotatedViews.remove(best);
+                    }
+                } catch (Throwable ignored) {}
+            };
+            previewScanNow = applyOnce;
+
             XC_MethodHook scan = new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     previewScanActivity = new java.lang.ref.WeakReference<>(
                             (android.app.Activity) param.thisObject);
                     if (previewScanRunning) return;
                     previewScanRunning = true;
-                    final android.os.Handler h =
-                            new android.os.Handler(android.os.Looper.getMainLooper());
-                    final Runnable[] loop = new Runnable[1];
-                    loop[0] = () -> {
-                        h.postDelayed(loop[0], 1000);
-                        boolean active = VcamConfig.isPreviewRotate() && isCameraCurrentlyActive();
-                        if (!active && rotatedViews.isEmpty()) return;
-                        try {
-                            if (!active) {
-                                restoreRotatedViews(rotatedViews, null);
-                                return;
-                            }
-                            android.app.Activity a = previewScanActivity == null
-                                    ? null : previewScanActivity.get();
-                            if (a == null || a.isFinishing() || a.isDestroyed()) return;
-                            android.view.View root = a.getWindow().getDecorView();
-                            java.util.List<android.view.View> views = new java.util.ArrayList<>();
-                            collectPreviewViews(root, views);
-                            android.view.View best = null;
-                            long bestArea = 0;
-                            for (android.view.View v : views) {
-                                if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
-                                if (isLikelySharedOrRemoteView(v)) continue;
-                                long area = (long) v.getWidth() * v.getHeight();
-                                if (area > bestArea) { bestArea = area; best = v; }
-                            }
-                            // Restore any previously rotated view that is no longer the selected target
-                            restoreRotatedViews(rotatedViews, best);
-                            if (best == null) return;
-                            float wantRotation = deviceOrientation == 0 ? -90f
-                                    : deviceOrientation == 2 ? 180f : 0f;
-                            float wantScale = deviceOrientation == 0 ? 1.7f : 1f;
-                            if (best.getRotation() != wantRotation
-                                    || best.getScaleX() != wantScale
-                                    || best.getScaleY() != wantScale
-                                    || best.getPivotX() != best.getWidth() / 2f
-                                    || best.getPivotY() != best.getHeight() / 2f) {
-                                best.setPivotX(best.getWidth() / 2f);
-                                best.setPivotY(best.getHeight() / 2f);
-                                best.setRotation(wantRotation);
-                                best.setScaleX(wantScale);
-                                best.setScaleY(wantScale);
-                            }
-                            if (wantRotation != 0f || wantScale != 1f) {
-                                rotatedViews.add(best);
-                            } else {
-                                rotatedViews.remove(best);
-                            }
-                        } catch (Throwable ignored) {}
+                    loopHolder[0] = () -> {
+                        h.postDelayed(loopHolder[0], 1000);
+                        applyOnce.run();
                     };
-                    h.postDelayed(loop[0], 500);
+                    h.postDelayed(loopHolder[0], 500);
                 }
             };
             XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onResume", scan);
@@ -1169,38 +1306,196 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
     }
 
-    private boolean isLikelySharedOrRemoteView(android.view.View view) {
-        android.view.View cur = view;
-        String[] exclude = {
-                "screenshare", "sharescreen", "share_view", "shareview", "docshare",
-                "whiteboard", "ppt", "pdf", "slide", "annot", "presenter", "remote_video", "remoteview"
+    private static String normalizeTokens(String raw) {
+        if (raw == null || raw.isEmpty()) return "";
+        return raw.replaceAll("([a-z0-9])([A-Z])", "$1_$2")
+                  .replaceAll("[^a-zA-Z0-9\\u4e00-\\u9fa5]+", " ")
+                  .toLowerCase(java.util.Locale.US);
+    }
+
+    private static boolean containsWordToken(String spacedLower, String[] tokens) {
+        if (spacedLower.isEmpty()) return false;
+        String padded = " " + spacedLower + " ";
+        for (String t : tokens) {
+            if (padded.contains(" " + t + " ")) return true;
+        }
+        return false;
+    }
+
+    private static boolean isPageBoundary(android.view.View v, android.view.View decorRoot) {
+        if (v == null || v == decorRoot || v.getId() == android.R.id.content) return true;
+        String cls = v.getClass().getName().toLowerCase(java.util.Locale.US);
+        return cls.contains("viewpager") || cls.contains("recyclerview")
+                || cls.contains("decorview") || cls.contains("horizontalscrollview");
+    }
+
+    private String matchShareKeyword(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String norm = normalizeTokens(raw);
+        String compact = norm.replace(" ", "");
+        String[] cnKeys = {
+                "屏幕共享", "共享屏幕", "正在观看", "共享中", "停止共享", "文档共享",
+                "白板", "批注", "激光笔", "发起共享", "共享", "分享", "缩放", "演示", "远端"
         };
-        for (int depth = 0; cur != null && depth < 5; depth++) {
+        for (String k : cnKeys) {
+            if (raw.contains(k)) return k;
+        }
+        String[] compactKeys = {
+                "screenshare", "sharescreen", "docshare", "whiteboard",
+                "watchshare", "remotevideo", "remoteview", "remoterender",
+                "remotesurface", "shareview", "sharecontainer", "sharecontent",
+                "sharerender", "sharelayout", "photoview", "subsampling", "txremote"
+        };
+        for (String k : compactKeys) {
+            if (compact.contains(k)) return k;
+        }
+        String[] wordKeys = {
+                "share", "shared", "sharing", "remote", "ppt", "pdf",
+                "slide", "slides", "annot", "annotation", "doodle",
+                "laser", "presenter", "board", "zoom", "zoomable"
+        };
+        if (containsWordToken(norm, wordKeys)) return norm.trim();
+        return null;
+    }
+
+    private String matchLocalKeyword(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String norm = normalizeTokens(raw);
+        String compact = norm.replace(" ", "");
+        String[] cnKeys = {"本地", "预览", "摄像头", "镜像", "我的视频"};
+        for (String k : cnKeys) {
+            if (raw.contains(k)) return k;
+        }
+        String[] compactKeys = {"localvideo", "localpreview", "localrender", "myvideo", "txlocal", "camerapreview"};
+        for (String k : compactKeys) {
+            if (compact.contains(k)) return k;
+        }
+        String[] wordKeys = {"local", "self", "preview", "camera", "capture", "mirror"};
+        if (containsWordToken(norm, wordKeys)) return norm.trim();
+        return null;
+    }
+
+    private String inspectViewSelfMetadata(android.view.View v, boolean shareMode) {
+        // Check class + up to 3 superclasses
+        Class<?> c = v.getClass();
+        for (int i = 0; c != null && i < 3; i++) {
+            String name = c.getName();
+            if (name.startsWith("android.") || name.startsWith("java.")) break;
+            String m = shareMode ? matchShareKeyword(name) : matchLocalKeyword(name);
+            if (m != null) return m;
+            c = c.getSuperclass();
+        }
+        CharSequence desc = v.getContentDescription();
+        if (desc != null) {
+            String m = shareMode ? matchShareKeyword(desc.toString()) : matchLocalKeyword(desc.toString());
+            if (m != null) return m;
+        }
+        Object tag = v.getTag();
+        if (tag instanceof CharSequence) {
+            String m = shareMode ? matchShareKeyword(tag.toString()) : matchLocalKeyword(tag.toString());
+            if (m != null) return m;
+        }
+        String idName = safeResName(v);
+        if (!idName.isEmpty()) {
+            String m = shareMode ? matchShareKeyword(idName) : matchLocalKeyword(idName);
+            if (m != null) return m;
+        }
+        return null;
+    }
+
+    private String findShareOrRemoteReason(android.view.View view, android.view.View decorRoot) {
+        android.view.View cur = view;
+        android.view.View pageRoot = view;
+        for (int depth = 0; cur != null && depth < 8; depth++) {
             try {
-                String cls = cur.getClass().getName().toLowerCase(java.util.Locale.US);
-                for (String kw : exclude) {
-                    if (cls.contains(kw)) return true;
-                }
-                CharSequence desc = cur.getContentDescription();
-                if (desc != null) {
-                    String d = desc.toString().toLowerCase(java.util.Locale.US);
-                    if (d.contains("共享") || d.contains("分享") || d.contains("白板")) return true;
-                    for (String kw : exclude) {
-                        if (d.contains(kw)) return true;
-                    }
-                }
-                int id = cur.getId();
-                if (id != android.view.View.NO_ID && id != 0 && cur.getResources() != null) {
-                    String name = cur.getResources().getResourceEntryName(id).toLowerCase(java.util.Locale.US);
-                    for (String kw : exclude) {
-                        if (name.contains(kw)) return true;
-                    }
-                }
+                if (isPageBoundary(cur, decorRoot)) break;
+                pageRoot = cur;
+                String m = inspectViewSelfMetadata(cur, true);
+                if (m != null) return m;
             } catch (Throwable ignored) {}
             android.view.ViewParent p = cur.getParent();
             cur = (p instanceof android.view.View) ? (android.view.View) p : null;
         }
-        return false;
+        // Also scan limited siblings/descendants inside this ViewPager page for share indicators
+        if (pageRoot instanceof android.view.ViewGroup && pageRoot != view) {
+            int[] budget = new int[]{40};
+            String sub = scanSubtreeForShareHints(pageRoot, budget);
+            if (sub != null) return sub;
+        }
+        return null;
+    }
+
+    private String scanSubtreeForShareHints(android.view.View v, int[] budget) {
+        if (v == null || budget[0] <= 0) return null;
+        budget[0]--;
+        try {
+            if (v instanceof android.widget.TextView) {
+                CharSequence t = ((android.widget.TextView) v).getText();
+                if (t != null && t.length() > 0 && t.length() <= 32) {
+                    String s = t.toString();
+                    String[] strictCn = {"屏幕共享", "共享屏幕", "正在观看", "共享中", "停止共享", "文档共享", "批注", "白板", "激光笔", "发起共享"};
+                    for (String k : strictCn) {
+                        if (s.contains(k)) return "txt:" + k;
+                    }
+                }
+            }
+            CharSequence desc = v.getContentDescription();
+            if (desc != null && desc.length() > 0 && desc.length() <= 32) {
+                String m = matchShareKeyword(desc.toString());
+                if (m != null) return "desc:" + m;
+            }
+            String res = safeResName(v);
+            if (!res.isEmpty()) {
+                String m = matchShareKeyword(res);
+                if (m != null) return "id:" + m;
+            }
+            if (v instanceof android.view.ViewGroup) {
+                android.view.ViewGroup g = (android.view.ViewGroup) v;
+                for (int i = 0; i < g.getChildCount() && budget[0] > 0; i++) {
+                    String hit = scanSubtreeForShareHints(g.getChildAt(i), budget);
+                    if (hit != null) return hit;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private String findLocalPreviewReason(android.view.View view, android.view.View decorRoot) {
+        android.view.View cur = view;
+        for (int depth = 0; cur != null && depth < 6; depth++) {
+            try {
+                if (isPageBoundary(cur, decorRoot)) break;
+                String m = inspectViewSelfMetadata(cur, false);
+                if (m != null) return m;
+            } catch (Throwable ignored) {}
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        }
+        return null;
+    }
+
+    private String safeResName(android.view.View v) {
+        try {
+            int id = v.getId();
+            if (id != android.view.View.NO_ID && id != 0 && v.getResources() != null) {
+                return v.getResources().getResourceEntryName(id);
+            }
+        } catch (Throwable ignored) {}
+        return "";
+    }
+
+    private String shortParentChain(android.view.View v, int maxDepth) {
+        StringBuilder sb = new StringBuilder();
+        android.view.ViewParent p = v.getParent();
+        for (int i = 0; i < maxDepth && p instanceof android.view.View; i++) {
+            android.view.View pv = (android.view.View) p;
+            if (i > 0) sb.append(">");
+            sb.append(pv.getClass().getSimpleName());
+            String r = safeResName(pv);
+            if (!r.isEmpty()) sb.append("#").append(r);
+            p = pv.getParent();
+        }
+        return sb.toString();
     }
 
     private void collectPreviewViews(android.view.View v, java.util.List<android.view.View> out) {
@@ -1409,6 +1704,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
         }
         if (shouldStopAll) {
+            AudioInjector.onVideoStopped();
             LocalSoundPlayer.onVideoStopped();
             ScreenKeepAwake.onVideoStopped();
             PlaybackOverlay.onVideoStopped();
@@ -1441,6 +1737,20 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
     }
 
+    private static void stopCamera1Players() {
+        MediaSyncClock.saveCurrentProgressNow();
+        videoSessionPrepared = false;
+        currentSessionStartUs = 0L;
+        try { if (hw_decode_obj != null) { hw_decode_obj.stopDecode(); hw_decode_obj = null; } } catch (Throwable ignored) {}
+        try { if (mplayer1 != null) { mplayer1.release(); mplayer1 = null; } } catch (Throwable ignored) {}
+        try { if (mMediaPlayer != null) { mMediaPlayer.release(); mMediaPlayer = null; } } catch (Throwable ignored) {}
+        is_someone_playing = false;
+        AudioInjector.onVideoStopped();
+        LocalSoundPlayer.onVideoStopped();
+        ScreenKeepAwake.onVideoStopped();
+        PlaybackOverlay.onVideoStopped();
+    }
+
     private void stopAllPlayers() {
         stopAllPlayersStatic(false);
     }
@@ -1465,6 +1775,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (previewRotator0 != null) { try { previewRotator0.stop(); } catch (Throwable ignored) {} previewRotator0 = null; }
             if (previewRotator1 != null) { try { previewRotator1.stop(); } catch (Throwable ignored) {} previewRotator1 = null; }
         }
+        AudioInjector.onVideoStopped();
         LocalSoundPlayer.onVideoStopped();
         ScreenKeepAwake.onVideoStopped();
         if (!keepOverlayForRestore) {
@@ -1519,6 +1830,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
             if (reader0Done && reader1Done && preview0Done && preview1Done && extraDone
                     && hasActiveVirtualVideo()) {
+                if (!AudioInjector.isVideoSessionActive()) {
+                    AudioInjector.onVideoStarted();
+                }
                 PlaybackOverlay.ensureVisibleIfActive();
                 return;
             }
@@ -1684,6 +1998,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             shouldNotifyStarted = newDecoderStarted || hasActiveVirtualVideo();
         }
         if (shouldNotifyStarted) {
+            AudioInjector.onVideoStarted();
             LocalSoundPlayer.onVideoStarted();
             ScreenKeepAwake.onVideoStarted();
             PlaybackOverlay.onVideoStarted();
@@ -2045,6 +2360,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     hw_decode_obj.setSaveFrames("", OutputImageFormat.NV21);
                     hw_decode_obj.setStartPositionUs(startUs);
                     hw_decode_obj.decode(video_path + "virtual.mp4");
+                    AudioInjector.onVideoStarted();
                     LocalSoundPlayer.onVideoStarted();
                     ScreenKeepAwake.onVideoStarted();
                     PlaybackOverlay.onVideoStarted();

@@ -2,6 +2,7 @@ package com.example.vcam;
 
 import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
@@ -9,6 +10,7 @@ import android.media.MediaCodec;
 import android.media.MediaExtractor;
 import android.media.MediaFormat;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
@@ -110,18 +112,67 @@ public class AudioInjector {
     private static final LinkedBlockingQueue<MonitorPacket> monitorQueue =
             new LinkedBlockingQueue<>(24);
     private static final Object monitorLock = new Object();
+    private static volatile boolean videoSessionActive = false;
     private static volatile boolean monitorEnabled = false;
     private static volatile Thread monitorThread = null;
+    private static final Object monitorTrackLock = new Object();
+    private static AudioTrack activeMonitorTrack = null;
+
+    public static boolean isVideoSessionActive() {
+        return videoSessionActive;
+    }
+
+    public static void onVideoStarted() {
+        boolean wasActive = videoSessionActive;
+        videoSessionActive = true;
+        boolean micActive = isMicInjectEnabled() && hasVideoWithAudio();
+        updateNativeMicActive(micActive);
+        onLocalMonitorChanged(micActive && VcamConfig.isPlaySound());
+        if (!wasActive && micActive) {
+            logInfo("video opened -> mic inject & monitor armed");
+        }
+    }
+
+    public static void onVideoStopped() {
+        if (!videoSessionActive && !running && !monitorEnabled) {
+            updateNativeMicActive(false);
+            return;
+        }
+        long curPos = MediaSyncClock.getAudioMasterPtsUs();
+        if (curPos > 0L) {
+            MediaSyncClock.saveProgressNow(curPos);
+        }
+        videoSessionActive = false;
+        updateNativeMicActive(false);
+        monitorEnabled = false;
+        stopInternal(true);
+        logInfo("video closed -> mic inject & local monitor paused");
+    }
 
     public static void onLocalMonitorChanged(boolean enabled) {
-        monitorEnabled = enabled;
-        if (!enabled) {
+        boolean effective = enabled && videoSessionActive;
+        monitorEnabled = effective;
+        if (!effective) {
             stopLocalMonitor();
         }
     }
 
+    private static void pauseLocalMonitorNow() {
+        monitorQueue.clear();
+        synchronized (monitorTrackLock) {
+            if (activeMonitorTrack != null) {
+                try {
+                    if (activeMonitorTrack.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+                        activeMonitorTrack.pause();
+                    }
+                    activeMonitorTrack.flush();
+                } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private static void enqueueLocalMonitor(byte[] src, int offset, int len, int rate, int ch) {
-        if (!monitorEnabled || len <= 0 || rate <= 0 || ch <= 0) return;
+        if (!monitorEnabled || !videoSessionActive || len <= 0 || rate <= 0 || ch <= 0) return;
         byte[] copy = new byte[len];
         System.arraycopy(src, offset, copy, 0, len);
         if (!monitorQueue.offer(new MonitorPacket(copy, rate, ch))) {
@@ -134,7 +185,7 @@ public class AudioInjector {
     private static void ensureMonitorThreadStarted() {
         if (monitorThread != null && monitorThread.isAlive()) return;
         synchronized (monitorLock) {
-            if (!monitorEnabled) return;
+            if (!monitorEnabled || !videoSessionActive) return;
             if (monitorThread != null && monitorThread.isAlive()) return;
             Thread t = new Thread(AudioInjector::monitorLoop, "vcam-mic-monitor");
             t.setDaemon(true);
@@ -144,7 +195,7 @@ public class AudioInjector {
     }
 
     private static void stopLocalMonitor() {
-        monitorQueue.clear();
+        pauseLocalMonitorNow();
         synchronized (monitorLock) {
             Thread t = monitorThread;
             monitorThread = null;
@@ -154,52 +205,230 @@ public class AudioInjector {
         }
     }
 
-    private static boolean isCommAudioMode() {
+    static boolean isHeadsetOrBtConnected(AudioManager am) {
+        if (am == null) return false;
         try {
-            Context ctx = appContext != null ? appContext : VcamConfig.getContext();
-            if (ctx != null) {
-                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-                if (am != null) {
-                    int mode = am.getMode();
-                    return mode == AudioManager.MODE_IN_COMMUNICATION
-                            || mode == AudioManager.MODE_IN_CALL;
+            if (Build.VERSION.SDK_INT >= 31) {
+                AudioDeviceInfo commDev = am.getCommunicationDevice();
+                if (commDev != null) {
+                    int t = commDev.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || t == AudioDeviceInfo.TYPE_BLE_SPEAKER
+                            || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || t == AudioDeviceInfo.TYPE_USB_HEADSET
+                            || t == AudioDeviceInfo.TYPE_USB_DEVICE) {
+                        return true;
+                    }
+                    if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                            || t == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) {
+                        return false;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (am.isBluetoothScoOn() || am.isWiredHeadsetOn()) return true;
+        } catch (Throwable ignored) {}
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                AudioDeviceInfo[] devs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                for (AudioDeviceInfo d : devs) {
+                    if (d == null) continue;
+                    int t = d.getType();
+                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                            || t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                            || t == AudioDeviceInfo.TYPE_BLE_HEADSET
+                            || t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                            || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                            || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                        return true;
+                    }
                 }
             }
         } catch (Throwable ignored) {}
         return false;
     }
 
-    private static byte[] downmixToStereoIfNeeded(byte[] pcm16, int ch) {
-        if (ch <= 2) return pcm16;
-        int frames = pcm16.length / (ch * 2);
-        byte[] out = new byte[frames * 4];
-        for (int i = 0; i < frames; i++) {
-            int baseIn = i * ch * 2;
-            int baseOut = i * 4;
-            out[baseOut] = pcm16[baseIn];
-            out[baseOut + 1] = pcm16[baseIn + 1];
-            out[baseOut + 2] = pcm16[baseIn + 2];
-            out[baseOut + 3] = pcm16[baseIn + 3];
+    /**
+     * Chooses the audio usage least likely to be silenced or trapped on the earpiece:
+     * - Headset/BT active in VoIP mode -> USAGE_VOICE_COMMUNICATION
+     * - No headset (speaker/earpiece) -> USAGE_MEDIA (loudspeaker, avoids VoIP HAL conflict & earpiece),
+     *   falling back to USAGE_VOICE_COMMUNICATION only if STREAM_MUSIC volume is 0 while call volume > 0.
+     */
+    static boolean shouldUseCommUsage() {
+        try {
+            Context ctx = appContext != null ? appContext : VcamConfig.getContext();
+            if (ctx == null) return false;
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            if (am == null) return false;
+            int mode = am.getMode();
+            boolean inCallMode = (mode == AudioManager.MODE_IN_COMMUNICATION
+                    || mode == AudioManager.MODE_IN_CALL);
+            if (!inCallMode) return false;
+            if (isHeadsetOrBtConnected(am)) return true;
+            int musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int callVol = am.getStreamVolume(AudioManager.STREAM_VOICE_CALL);
+            return musicVol == 0 && callVol > 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static String describeAudioEnv(AudioManager am, AudioTrack track) {
+        StringBuilder sb = new StringBuilder();
+        if (am != null) {
+            try {
+                sb.append("mode=").append(am.getMode())
+                  .append(" spk=").append(am.isSpeakerphoneOn())
+                  .append(" hs=").append(isHeadsetOrBtConnected(am))
+                  .append(" vol(m=").append(am.getStreamVolume(AudioManager.STREAM_MUSIC))
+                  .append("/").append(am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
+                  .append(",v=").append(am.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
+                  .append("/").append(am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL))
+                  .append(")");
+            } catch (Throwable ignored) {}
+        }
+        if (track != null && Build.VERSION.SDK_INT >= 23) {
+            try {
+                AudioDeviceInfo rd = track.getRoutedDevice();
+                if (rd != null) {
+                    sb.append(" routeType=").append(rd.getType())
+                      .append("(").append(rd.getProductName()).append(")");
+                } else {
+                    sb.append(" routeType=null");
+                }
+            } catch (Throwable ignored) {}
+        }
+        return sb.toString();
+    }
+
+    private static float computePeakPcm16(byte[] pcm16) {
+        int peak = 0;
+        for (int i = 0; i + 1 < pcm16.length; i += 2) {
+            int s = (short) ((pcm16[i + 1] << 8) | (pcm16[i] & 0xFF));
+            int a = s < 0 ? -s : s;
+            if (a > peak) peak = a;
+        }
+        return peak / 32768.0f;
+    }
+
+    /**
+     * Converts arbitrary PCM16 (1/2/N ch, e.g. 16kHz mono) into 48kHz stereo PCM16
+     * (or keeps native rate when dstRate == srcRate) for universal HAL compatibility.
+     */
+    private static byte[] convertMonitorPcm(byte[] pcm16, int srcRate, int srcCh, int dstRate, int dstCh) {
+        if (srcCh <= 0 || srcRate <= 0 || pcm16.length < srcCh * 2) return new byte[0];
+        int srcFrames = pcm16.length / (srcCh * 2);
+        if (srcFrames <= 0) return new byte[0];
+        if (srcRate == dstRate && srcCh == dstCh) return pcm16;
+
+        int dstFrames = (srcRate == dstRate)
+                ? srcFrames
+                : Math.max(1, (int) Math.round(srcFrames * ((double) dstRate / (double) srcRate)));
+        byte[] out = new byte[dstFrames * dstCh * 2];
+        double ratio = (srcFrames > 1 && dstFrames > 1)
+                ? ((double) (srcFrames - 1) / (double) (dstFrames - 1)) : 0.0;
+
+        for (int i = 0; i < dstFrames; i++) {
+            double pos = (srcRate == dstRate) ? i : (i * ratio);
+            int idx0 = (int) pos;
+            if (idx0 >= srcFrames) idx0 = srcFrames - 1;
+            int idx1 = (idx0 + 1 < srcFrames) ? (idx0 + 1) : idx0;
+            double frac = pos - idx0;
+
+            for (int c = 0; c < dstCh; c++) {
+                int sc = (c < srcCh) ? c : 0;
+                int o0 = (idx0 * srcCh + sc) * 2;
+                int o1 = (idx1 * srcCh + sc) * 2;
+                short s0 = (short) ((pcm16[o0 + 1] << 8) | (pcm16[o0] & 0xFF));
+                short s1 = (short) ((pcm16[o1 + 1] << 8) | (pcm16[o1] & 0xFF));
+                int val = (int) Math.round(s0 + (s1 - s0) * frac);
+                if (val > 32767) val = 32767;
+                if (val < -32768) val = -32768;
+                int outOff = (i * dstCh + c) * 2;
+                out[outOff] = (byte) (val & 0xFF);
+                out[outOff + 1] = (byte) ((val >> 8) & 0xFF);
+            }
         }
         return out;
     }
 
+    private static AudioTrack tryCreateMonitorTrack(int rate, int ch, boolean commUsage) {
+        int chMask = (ch == 1) ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
+        int minBuf = AudioTrack.getMinBufferSize(rate, chMask, AudioFormat.ENCODING_PCM_16BIT);
+        if (minBuf <= 0) {
+            minBuf = Math.max(2048, (rate * ch * 2) / 20);
+        }
+        int bufBytes = Math.max(minBuf * 2, (rate * ch * 2) / 8); // ~125ms buffer
+        AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(commUsage ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+                        : AudioAttributes.USAGE_MEDIA)
+                .setContentType(commUsage ? AudioAttributes.CONTENT_TYPE_SPEECH
+                        : AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+        AudioFormat af = new AudioFormat.Builder()
+                .setSampleRate(rate)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(chMask)
+                .build();
+        AudioTrack created = new AudioTrack(
+                attrs, af, bufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+        if (created.getState() != AudioTrack.STATE_INITIALIZED) {
+            logInfo("[monitor] AudioTrack init failed: rate=" + rate + " ch=" + ch
+                    + " usage=" + (commUsage ? "VOICE_COMM" : "MEDIA")
+                    + " state=" + created.getState());
+            try { created.release(); } catch (Throwable ignored) {}
+            return null;
+        }
+        created.setVolume(AudioTrack.getMaxVolume());
+        created.play();
+        return created;
+    }
+
+    private static void releaseMonitorTrackSafe(AudioTrack t) {
+        if (t == null) return;
+        synchronized (monitorTrackLock) {
+            if (activeMonitorTrack == t) {
+                activeMonitorTrack = null;
+            }
+            try { t.pause(); } catch (Throwable ignored) {}
+            try { t.flush(); } catch (Throwable ignored) {}
+            try { t.stop(); } catch (Throwable ignored) {}
+            try { t.release(); } catch (Throwable ignored) {}
+        }
+    }
+
     private static void monitorLoop() {
         AudioTrack track = null;
-        int curRate = 0;
-        int curCh = 0;
-        boolean curComm = false;
+        int trackRate = 0;
+        int trackCh = 0;
+        boolean trackComm = false;
+        boolean forceFallbackUsage = false;
         long lastModeCheckMs = 0L;
         int idleTimeouts = 0;
+        int pktCount = 0;
+        long totalBytesWritten = 0L;
+        float maxPeak = 0f;
+        boolean loggedSummary = false;
+
+        AudioManager am = null;
+        try {
+            Context ctx = appContext != null ? appContext : VcamConfig.getContext();
+            if (ctx != null) {
+                am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            }
+        } catch (Throwable ignored) {}
 
         try {
-            while (monitorEnabled) {
+            while (monitorEnabled && videoSessionActive) {
                 MonitorPacket pkt = monitorQueue.poll(120, TimeUnit.MILLISECONDS);
-                if (!monitorEnabled) break;
+                if (!monitorEnabled || !videoSessionActive) break;
                 if (pkt == null) {
                     idleTimeouts++;
                     if (track != null && idleTimeouts >= 4) {
-                        try { track.pause(); track.flush(); } catch (Throwable ignored) {}
+                        pauseLocalMonitorNow();
                     }
                     if (idleTimeouts >= 25) {
                         break; // Release AudioTrack cleanly after ~3s of silence
@@ -208,61 +437,93 @@ public class AudioInjector {
                 }
                 idleTimeouts = 0;
 
-                int outCh = pkt.channels >= 2 ? 2 : 1;
                 long now = System.currentTimeMillis();
-                boolean comm = curComm;
-                if (track == null || now - lastModeCheckMs >= 600L) {
-                    comm = isCommAudioMode();
+                boolean wantComm = trackComm;
+                if (track == null || now - lastModeCheckMs >= 1000L) {
+                    wantComm = shouldUseCommUsage();
+                    if (forceFallbackUsage) wantComm = !wantComm;
                     lastModeCheckMs = now;
                 }
 
-                if (track == null || pkt.sampleRate != curRate || outCh != curCh || comm != curComm) {
+                if (track == null || wantComm != trackComm) {
                     if (track != null) {
-                        try { track.stop(); } catch (Throwable ignored) {}
-                        try { track.release(); } catch (Throwable ignored) {}
+                        releaseMonitorTrackSafe(track);
                         track = null;
                     }
-                    int chMask = (outCh == 1) ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
-                    int minBuf = AudioTrack.getMinBufferSize(pkt.sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT);
-                    if (minBuf <= 0) {
-                        minBuf = Math.max(1024, (pkt.sampleRate * outCh * 2) / 20);
+                    // Prefer universal 48kHz stereo for best AudioFlinger/HAL compatibility,
+                    // then fall back to native packet rate/ch and opposite AudioUsage if needed.
+                    int[] tryRates = (pkt.sampleRate == 48000)
+                            ? new int[]{48000} : new int[]{48000, pkt.sampleRate};
+                    int[] tryChs = (pkt.channels == 1)
+                            ? new int[]{2, 1} : new int[]{2, Math.min(2, pkt.channels)};
+                    boolean[] tryUsages = new boolean[]{wantComm, !wantComm};
+
+                    outer:
+                    for (boolean u : tryUsages) {
+                        for (int r : tryRates) {
+                            for (int c : tryChs) {
+                                AudioTrack cand = tryCreateMonitorTrack(r, c, u);
+                                if (cand != null) {
+                                    synchronized (monitorTrackLock) {
+                                        if (!monitorEnabled || !videoSessionActive) {
+                                            try { cand.stop(); } catch (Throwable ignored) {}
+                                            try { cand.release(); } catch (Throwable ignored) {}
+                                            break outer;
+                                        }
+                                        track = cand;
+                                        activeMonitorTrack = cand;
+                                    }
+                                    trackRate = r;
+                                    trackCh = c;
+                                    trackComm = u;
+                                    break outer;
+                                }
+                            }
+                        }
                     }
-                    int bufBytes = Math.max(minBuf * 2, (pkt.sampleRate * outCh * 2) / 10);
-                    AudioAttributes attrs = new AudioAttributes.Builder()
-                            .setUsage(comm ? AudioAttributes.USAGE_VOICE_COMMUNICATION
-                                    : AudioAttributes.USAGE_MEDIA)
-                            .setContentType(comm ? AudioAttributes.CONTENT_TYPE_SPEECH
-                                    : AudioAttributes.CONTENT_TYPE_MOVIE)
-                            .build();
-                    AudioFormat af = new AudioFormat.Builder()
-                            .setSampleRate(pkt.sampleRate)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                            .setChannelMask(chMask)
-                            .build();
-                    AudioTrack created = new AudioTrack(
-                            attrs, af, bufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-                    if (created.getState() != AudioTrack.STATE_INITIALIZED) {
-                        try { created.release(); } catch (Throwable ignored) {}
-                        Thread.sleep(200);
+
+                    if (track == null) {
+                        logInfo("[monitor] ALL AudioTrack configs failed! " + describeAudioEnv(am, null));
+                        Thread.sleep(300);
                         continue;
                     }
-                    created.setVolume(1.0f);
-                    created.play();
-                    track = created;
-                    curRate = pkt.sampleRate;
-                    curCh = outCh;
-                    curComm = comm;
-                    logInfo("local mic monitor started: " + curRate + "Hz ch=" + curCh
-                            + " mode=" + (curComm ? "VOICE_COMM" : "MEDIA"));
+                    loggedSummary = false;
+                    pktCount = 0;
+                    totalBytesWritten = 0L;
+                    maxPeak = 0f;
+                    logInfo("[monitor] started " + trackRate + "Hz ch=" + trackCh
+                            + " usage=" + (trackComm ? "VOICE_COMM" : "MEDIA")
+                            + " state=" + track.getState() + " playState=" + track.getPlayState()
+                            + " " + describeAudioEnv(am, track));
                 } else if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                     try { track.play(); } catch (Throwable ignored) {}
                 }
 
-                byte[] payload = downmixToStereoIfNeeded(pkt.pcm16, pkt.channels);
+                float pk = computePeakPcm16(pkt.pcm16);
+                if (pk > maxPeak) maxPeak = pk;
+
+                byte[] payload = convertMonitorPcm(pkt.pcm16, pkt.sampleRate, pkt.channels, trackRate, trackCh);
+                if (payload.length == 0) continue;
+
+                if (!monitorEnabled || !videoSessionActive) break;
                 int written = track.write(payload, 0, payload.length);
+                if (!monitorEnabled || !videoSessionActive) break;
                 if (written < 0) {
-                    try { track.release(); } catch (Throwable ignored) {}
+                    logInfo("[monitor] write error=" + written + " toggling usage fallback. "
+                            + describeAudioEnv(am, track));
+                    forceFallbackUsage = !forceFallbackUsage;
+                    releaseMonitorTrackSafe(track);
                     track = null;
+                    continue;
+                }
+                pktCount++;
+                totalBytesWritten += written;
+                if (!loggedSummary && pktCount >= 25) {
+                    loggedSummary = true;
+                    logInfo("[monitor] health pkts=" + pktCount + " bytes=" + totalBytesWritten
+                            + " peak=" + String.format(java.util.Locale.US, "%.2f", maxPeak)
+                            + " src=" + pkt.sampleRate + "Hz/" + pkt.channels + "ch"
+                            + " " + describeAudioEnv(am, track));
                 }
             }
         } catch (InterruptedException ignored) {
@@ -270,8 +531,7 @@ public class AudioInjector {
             logInfo("local mic monitor error: " + t);
         } finally {
             if (track != null) {
-                try { track.stop(); } catch (Throwable ignored) {}
-                try { track.release(); } catch (Throwable ignored) {}
+                releaseMonitorTrackSafe(track);
             }
             synchronized (monitorLock) {
                 if (monitorThread == Thread.currentThread()) {
@@ -384,7 +644,7 @@ public class AudioInjector {
             try {
                 nativeInit();
                 nativeReady = true;
-                updateNativeMicActive(VcamConfig.isMicEnabled() && VcamConfig.hasVideo());
+                updateNativeMicActive(videoSessionActive && VcamConfig.isMicEnabled() && VcamConfig.hasVideo());
                 logInfo("nativeInit ok in " + proc);
             } catch (Throwable t) {
                 logInfo("nativeInit failed: " + t);
@@ -398,7 +658,7 @@ public class AudioInjector {
         if (ctx != null) {
             appContext = ctx.getApplicationContext();
             VcamConfig.init(appContext);
-            boolean activeNow = isMicInjectEnabled() && hasVideoWithAudio();
+            boolean activeNow = videoSessionActive && isMicInjectEnabled() && hasVideoWithAudio();
             updateNativeMicActive(activeNow);
             onLocalMonitorChanged(activeNow && VcamConfig.isPlaySound());
             logInfo("initContext ok, micEnabled=" + isMicInjectEnabled()
@@ -407,7 +667,7 @@ public class AudioInjector {
     }
 
     public static void onMicSwitchChanged(boolean enabled) {
-        boolean activeNow = enabled && hasVideoWithAudio();
+        boolean activeNow = videoSessionActive && enabled && hasVideoWithAudio();
         updateNativeMicActive(activeNow);
         onLocalMonitorChanged(activeNow && VcamConfig.isPlaySound());
         logInfo("mic switch -> " + (enabled ? "ON (inject virtual.mp4)" : "OFF (passthrough real mic)"));
@@ -463,13 +723,16 @@ public class AudioInjector {
     }
 
     public static synchronized void ensureStarted(int targetRate, int targetCh) {
+        if (!videoSessionActive || !isMicInjectEnabled() || !hasVideoWithAudio()) {
+            return;
+        }
         if (targetRate <= 0) targetRate = 16000;
         if (targetCh <= 0) targetCh = 1;
         if (running && targetRate == targetSampleRate && targetCh == targetChannels
                 && decodeThread != null && decodeThread.isAlive()) {
             return;
         }
-        stopLocked();
+        stopInternal(false);
         targetSampleRate = targetRate;
         targetChannels = targetCh;
         running = true;
@@ -485,6 +748,10 @@ public class AudioInjector {
     }
 
     public static synchronized void stopLocked() {
+        stopInternal(true);
+    }
+
+    private static synchronized void stopInternal(boolean notifyOverlay) {
         running = false;
         if (decodeThread != null) {
             decodeThread.interrupt();
@@ -494,7 +761,9 @@ public class AudioInjector {
         stopLocalMonitor();
         resetSeq.incrementAndGet();
         MediaSyncClock.onAudioStopped();
-        PlaybackOverlay.onVideoStopped();
+        if (notifyOverlay) {
+            PlaybackOverlay.onVideoStopped();
+        }
     }
 
     // ---- JNI entry point for Native AAudio / OpenSL ES / libaudioclient hooks ----
@@ -503,15 +772,18 @@ public class AudioInjector {
         if (source == 3 && isInJavaRead()) {
             return false;
         }
-        if (!isMicInjectEnabled() || !hasVideoWithAudio() || lenBytes <= 0 || out == null || out.length < lenBytes) {
+        if (!videoSessionActive || !isMicInjectEnabled() || !hasVideoWithAudio()
+                || lenBytes <= 0 || out == null || out.length < lenBytes) {
             return false;
         }
         try {
             ensureStarted(sampleRate, channels);
+            if (!videoSessionActive) return false;
             if (format == 2) { // PCM_FLOAT
                 int numSamples = lenBytes / 4;
                 byte[] pcm16 = new byte[numSamples * 2];
                 int nBytes = fillBytesInternal(pcm16, 0, pcm16.length, false);
+                if (nBytes <= 0 && !videoSessionActive) return false;
                 int validSamples = nBytes / 2;
                 FloatBuffer fb = ByteBuffer.wrap(out, 0, lenBytes)
                         .order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
@@ -524,6 +796,7 @@ public class AudioInjector {
                 }
             } else { // PCM_I16
                 int n = fillBytesInternal(out, 0, lenBytes, false);
+                if (n <= 0 && !videoSessionActive) return false;
                 for (int i = n; i < lenBytes; i++) {
                     out[i] = 0;
                 }
@@ -544,7 +817,7 @@ public class AudioInjector {
     }
 
     private static int fillBytesInternal(byte[] out, int offset, int len, boolean allowShortWait) {
-        if (len <= 0) return 0;
+        if (len <= 0 || !videoSessionActive) return 0;
         synchronized (fillLock) {
             int curSeq = resetSeq.get();
             if (seenResetSeq != curSeq) {
@@ -565,7 +838,7 @@ public class AudioInjector {
                     }
                     int n = Math.min(len - filled, currentChunk.data.length - currentPos);
                     System.arraycopy(currentChunk.data, currentPos, out, offset + filled, n);
-                    if (monitorEnabled) {
+                    if (monitorEnabled && videoSessionActive) {
                         enqueueLocalMonitor(currentChunk.data, currentPos, n, targetSampleRate, targetChannels);
                     }
                     currentPos += n;
@@ -982,10 +1255,14 @@ public class AudioInjector {
                 long skipUntilUs = -1L;
                 boolean startCompleted = MediaSyncClock.isPlaybackCompleted();
                 if (!startCompleted) {
+                    long reqSeekUs = pendingSeekUs;
+                    pendingSeekUs = 0L;
                     long recentVidUs = MediaSyncClock.getRecentVideoPtsUs();
                     long initialTargetUs = 0L;
                     if (recentVidUs > 150_000L) {
                         initialTargetUs = recentVidUs + 30_000L;
+                    } else if (reqSeekUs > 150_000L) {
+                        initialTargetUs = reqSeekUs;
                     } else if (VcamConfig.isResumeProgress()) {
                         long savedUs = MediaSyncClock.getResumeStartUs();
                         if (savedUs > 150_000L) {
@@ -1108,6 +1385,7 @@ public class AudioInjector {
                                 Thread.sleep(20);
                             }
                             if (running && !resetRequested) {
+                                pauseLocalMonitorNow();
                                 MediaSyncClock.onAudioStopped();
                                 if (MediaSyncClock.getRecentVideoPtsUs() < 0L) {
                                     MediaSyncClock.onPlaybackCompleted();

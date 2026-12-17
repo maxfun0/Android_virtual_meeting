@@ -133,6 +133,7 @@ public class VcamConfig {
         boolean prevDisabled = disabled;
         boolean prevMic = micEnabled;
         boolean prevPlaySound = playSound;
+        boolean prevPreviewRotate = previewRotate;
 
         disabled = newDisabled;
         boolean active = !newDisabled && hasVideo;
@@ -140,13 +141,17 @@ public class VcamConfig {
         sensorLand = active && rawSensorLand;
         previewRotate = active && rawPreviewRotate;
         micEnabled = active && rawMicEnabled;
-        AudioInjector.updateNativeMicActive(micEnabled);
+        boolean micRuntimeActive = micEnabled && AudioInjector.isVideoSessionActive();
+        AudioInjector.updateNativeMicActive(micRuntimeActive);
         lastRefreshMs = System.currentTimeMillis();
 
         if (prevMic != micEnabled) {
             AudioInjector.onMicSwitchChanged(micEnabled);
         }
-        AudioInjector.onLocalMonitorChanged(playSound && micEnabled);
+        AudioInjector.onLocalMonitorChanged(playSound && micRuntimeActive);
+        if (prevPreviewRotate != previewRotate) {
+            HookMain.triggerPreviewRotationCheck();
+        }
         if (prevPlaySound != playSound || prevMic != micEnabled) {
             LocalSoundPlayer.syncState();
         }
@@ -173,6 +178,31 @@ public class VcamConfig {
         }
     }
 
+    /**
+     * One-tap live toggle for local preview counter-rotation directly from the floating pill.
+     * Applies immediately in-memory and persists to OutProvider asynchronously.
+     */
+    public static void setPreviewRotateFromOverlay(boolean enabled) {
+        rawPreviewRotate = enabled;
+        boolean active = !disabled && hasVideo;
+        previewRotate = active && enabled;
+        lastRefreshMs = System.currentTimeMillis();
+        HookMain.triggerPreviewRotationCheck();
+        try {
+            refreshExecutor.execute(() -> {
+                Context ctx = getContext();
+                if (ctx == null) return;
+                try {
+                    Bundle extras = new Bundle();
+                    extras.putBoolean(OutProvider.KEY_PREVIEW_ROTATE, enabled);
+                    ctx.getContentResolver().call(PROVIDER_URI, "setPreviewRotate", null, extras);
+                } catch (Throwable ignored) {
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+    }
+
     private static void doRefreshSync() {
         lastRefreshMs = System.currentTimeMillis();
         Context ctx = getContext();
@@ -181,6 +211,7 @@ public class VcamConfig {
         boolean prevDisabled = disabled;
         boolean prevMic = micEnabled;
         boolean prevPlaySound = playSound;
+        boolean prevPreviewRotate = previewRotate;
         try {
             Bundle b = ctx.getContentResolver().call(PROVIDER_URI, "getFlags", null, null);
             if (b != null) {
@@ -205,9 +236,10 @@ public class VcamConfig {
                 previewRotate = active && rawPreviewRotate;
                 boolean mic = active && rawMicEnabled;
                 micEnabled = mic;
-                AudioInjector.updateNativeMicActive(mic);
+                boolean micRuntimeActive = mic && AudioInjector.isVideoSessionActive();
+                AudioInjector.updateNativeMicActive(micRuntimeActive);
 
-                AudioInjector.onLocalMonitorChanged(ps && mic);
+                AudioInjector.onLocalMonitorChanged(ps && micRuntimeActive);
                 if (initialized) {
                     if (prevDisabled != dis) {
                         if (dis) {
@@ -218,6 +250,9 @@ public class VcamConfig {
                     }
                     if (prevMic != mic) {
                         AudioInjector.onMicSwitchChanged(mic);
+                    }
+                    if (prevPreviewRotate != previewRotate || prevDisabled != dis) {
+                        HookMain.triggerPreviewRotationCheck();
                     }
                     if (prevPlaySound != ps || prevMic != mic || prevDisabled != dis) {
                         LocalSoundPlayer.syncState();
