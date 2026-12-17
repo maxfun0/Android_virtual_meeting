@@ -5,7 +5,7 @@
     <string name="Warning">请勿用于非法用途，所有后果自负!</string>
     <string name="switch1">强制显示权限缺失提示</string>
     <string name="switch2">临时关闭模块</string>
-    <string name="switch3">播放视频声音</string>
+    <string name="switch3">播放视频声音（本地监听，可与麦克风注入同开）</string>
     <string name="switch4">强制每个应用程序使用私有目录（无论权限如何）</string>
     <string name="switch6">把视频声音替换进麦克风</string>
     <string name="permission_lack_warn">无权限</string>

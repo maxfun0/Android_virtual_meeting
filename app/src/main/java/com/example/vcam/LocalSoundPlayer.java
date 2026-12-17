@@ -12,14 +12,9 @@ import android.util.Log;
 import java.io.File;
 
 /**
- * Dedicated local speaker audio player for the "播放视频声音" (play_sound) switch.
- *
- * Why a dedicated player is required:
- * Modern RTC / meeting apps (e.g. Tencent Meeting) use Camera2 ImageReader surfaces
- * (Surface(name=null)) without passing a direct preview Surface to CaptureRequest.Builder,
- * so preview MediaPlayers are never created and VideoToFrames only decodes the video track.
- * LocalSoundPlayer decouples local audio output from preview surfaces, syncs to
- * MediaSyncClock, and responds immediately when the switch is toggled mid-meeting.
+ * Dedicated local audio player for the "播放视频声音" (play_sound) switch when
+ * mic injection is OFF (when mic injection is ON, AudioInjector's LocalMicMonitor
+ * directly plays the exact injected PCM frames for sample-accurate local monitoring).
  */
 public class LocalSoundPlayer {
 
@@ -99,7 +94,8 @@ public class LocalSoundPlayer {
         boolean shouldPlay = videoSessionActive
                 && !VcamConfig.isDisabled()
                 && VcamConfig.hasVideo()
-                && VcamConfig.isPlaySound();
+                && VcamConfig.isPlaySound()
+                && !VcamConfig.isMicEnabled();
         if (!shouldPlay) {
             stopInternal();
             return;
@@ -107,10 +103,27 @@ public class LocalSoundPlayer {
         startInternal();
     }
 
+    private static boolean isInCommMode() {
+        try {
+            Context ctx = VcamConfig.getContext();
+            if (ctx != null) {
+                AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) {
+                    int mode = am.getMode();
+                    return mode == AudioManager.MODE_IN_COMMUNICATION
+                            || mode == AudioManager.MODE_IN_CALL;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
     private static void startInternal() {
         synchronized (LOCK) {
             String localPath = resolveLocalVideoPath();
-            String sourceKey = localPath != null ? localPath : "provider://virtual.mp4";
+            boolean commMode = isInCommMode();
+            String sourceKey = (localPath != null ? localPath : "provider://virtual.mp4")
+                    + (commMode ? "|comm" : "|media");
             if (player != null && sourceKey.equals(activeSourceKey)) {
                 try {
                     player.setVolume(1.0f, 1.0f);
@@ -133,10 +146,11 @@ public class LocalSoundPlayer {
             ParcelFileDescriptor pfd = null;
             try {
                 mp.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .setUsage(commMode ? AudioAttributes.USAGE_VOICE_COMMUNICATION
+                                : AudioAttributes.USAGE_MEDIA)
+                        .setContentType(commMode ? AudioAttributes.CONTENT_TYPE_SPEECH
+                                : AudioAttributes.CONTENT_TYPE_MOVIE)
                         .build());
-                mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
                 mp.setLooping(false);
                 mp.setVolume(1.0f, 1.0f);
 

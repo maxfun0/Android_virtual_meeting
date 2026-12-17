@@ -1,6 +1,7 @@
 package com.example.vcam;
 
 import android.app.Activity;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -20,6 +21,9 @@ import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -28,17 +32,28 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Draggable, zero-permission in-app floating HUD attached to the foreground Activity's DecorView.
- * Displays virtual video remaining/total duration and provides a one-tap button to
- * temporarily disable ("临时关闭") or restore ("恢复") the module without leaving the meeting.
+ * Resilient, draggable, zero-permission in-app floating HUD attached to the foreground
+ * Activity's DecorView.
+ *
+ * Anti-disappearance protections:
+ * - Tracks the live resumed Activity stack (onResume/onPause/onDestroy/onWindowFocusChanged)
+ *   and cross-checks ActivityThread.mActivities so Activity switches never strand the pill.
+ * - Stores user-dragged position as normalized screen ratios and re-clamps inside parent
+ *   bounds on orientation/size changes and every tick so the pill never goes off-screen.
+ * - Uses 48dp elevation/translationZ and automatic Z-order recovery above meeting chrome.
+ * - Debounces stop events (800ms) and self-heals whenever virtual video or mic injection is active.
  */
 public class PlaybackOverlay {
 
     private static final String OVERLAY_TAG = "vcam_playback_hud_pill";
     private static final long TICK_MS = 500L;
+    private static final long STOP_GRACE_MS = 800L;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean hooksInstalled = new AtomicBoolean(false);
+
+    private static final Object STACK_LOCK = new Object();
+    private static final List<WeakReference<Activity>> resumedStack = new ArrayList<>();
 
     private static volatile boolean active = false;
     private static volatile boolean pinnedDisabled = false;
@@ -47,17 +62,50 @@ public class PlaybackOverlay {
     private static volatile WeakReference<TextView> statusViewRef = null;
     private static volatile WeakReference<TextView> toggleBtnRef = null;
     private static volatile WeakReference<TextView> closeBtnRef = null;
+    private static volatile WeakReference<View> watchedDecorRef = null;
 
-    // Remember user-dragged coordinates across Activity switches
-    private static volatile float savedX = -1f;
-    private static volatile float savedY = -1f;
+    // Normalized position in [0, 1] relative to draggable area; <0 means default top-left
+    private static volatile float savedFracX = -1f;
+    private static volatile float savedFracY = -1f;
+    private static volatile boolean isDraggingNow = false;
+
+    private static final View.OnLayoutChangeListener decorLayoutListener =
+            (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                    MAIN.post(PlaybackOverlay::reclampCurrentPill);
+                }
+            };
+
+    private static final Runnable pendingStopHide = new Runnable() {
+        @Override
+        public void run() {
+            if (pinnedDisabled) {
+                updateUiOnMainThread();
+                return;
+            }
+            if (isAnyInjectionActive()) {
+                active = true;
+                MAIN.removeCallbacks(ticker);
+                updateUiOnMainThread();
+                MAIN.postDelayed(ticker, TICK_MS);
+                return;
+            }
+            active = false;
+            MAIN.removeCallbacks(ticker);
+            hideOnMainThread();
+        }
+    };
 
     private static final Runnable ticker = new Runnable() {
         @Override
         public void run() {
             if (!active && !pinnedDisabled) {
-                hideOnMainThread();
-                return;
+                if (isAnyInjectionActive()) {
+                    active = true;
+                } else {
+                    hideOnMainThread();
+                    return;
+                }
             }
             if (!pinnedDisabled && VcamConfig.isDisabled()) {
                 active = false;
@@ -70,6 +118,11 @@ public class PlaybackOverlay {
             }
         }
     };
+
+    private static boolean isAnyInjectionActive() {
+        return !VcamConfig.isDisabled()
+                && (HookMain.hasActiveVirtualVideo() || AudioInjector.isRunning());
+    }
 
     public static void installHooks(ClassLoader cl) {
         if (!hooksInstalled.compareAndSet(false, true)) return;
@@ -86,6 +139,28 @@ public class PlaybackOverlay {
         } catch (Throwable ignored) {}
 
         try {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onPause", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        removeFromResumedStack((Activity) param.thisObject);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onDestroy", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.thisObject instanceof Activity) {
+                        removeFromResumedStack((Activity) param.thisObject);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        try {
             XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onWindowFocusChanged",
                     boolean.class, new XC_MethodHook() {
                 @Override
@@ -96,6 +171,45 @@ public class PlaybackOverlay {
                 }
             });
         } catch (Throwable ignored) {}
+
+        try {
+            XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onConfigurationChanged",
+                    Configuration.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    if (active || pinnedDisabled) {
+                        MAIN.postDelayed(PlaybackOverlay::reclampCurrentPill, 120L);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {}
+    }
+
+    private static void pushToResumedStack(Activity act) {
+        if (act == null) return;
+        synchronized (STACK_LOCK) {
+            Iterator<WeakReference<Activity>> it = resumedStack.iterator();
+            while (it.hasNext()) {
+                Activity cur = it.next().get();
+                if (cur == null || cur == act || cur.isFinishing() || cur.isDestroyed()) {
+                    it.remove();
+                }
+            }
+            resumedStack.add(new WeakReference<>(act));
+        }
+    }
+
+    private static void removeFromResumedStack(Activity act) {
+        if (act == null) return;
+        synchronized (STACK_LOCK) {
+            Iterator<WeakReference<Activity>> it = resumedStack.iterator();
+            while (it.hasNext()) {
+                Activity cur = it.next().get();
+                if (cur == null || cur == act || cur.isFinishing() || cur.isDestroyed()) {
+                    it.remove();
+                }
+            }
+        }
     }
 
     public static boolean isPinnedDisabled() {
@@ -104,9 +218,28 @@ public class PlaybackOverlay {
 
     private static void onActivityResumed(Activity activity) {
         if (activity == null) return;
+        pushToResumedStack(activity);
         currentActivityRef = new WeakReference<>(activity);
+        // Self-heal: if video or mic injection is running, ensure HUD reattaches to this Activity
+        if (!active && !pinnedDisabled && isAnyInjectionActive()) {
+            active = true;
+        }
         if (active || pinnedDisabled) {
-            MAIN.post(PlaybackOverlay::updateUiOnMainThread);
+            MAIN.removeCallbacks(pendingStopHide);
+            MAIN.post(() -> {
+                updateUiOnMainThread();
+                MAIN.removeCallbacks(ticker);
+                if (active || pinnedDisabled) {
+                    MAIN.postDelayed(ticker, TICK_MS);
+                }
+            });
+        }
+    }
+
+    /** Fast-path self-healing check called during active playback loops. */
+    public static void ensureVisibleIfActive() {
+        if (!active && !pinnedDisabled && !VcamConfig.isDisabled()) {
+            onVideoStarted();
         }
     }
 
@@ -114,6 +247,7 @@ public class PlaybackOverlay {
         if (VcamConfig.isDisabled()) return;
         pinnedDisabled = false;
         active = true;
+        MAIN.removeCallbacks(pendingStopHide);
         MAIN.removeCallbacks(ticker);
         MAIN.post(() -> {
             updateUiOnMainThread();
@@ -131,30 +265,43 @@ public class PlaybackOverlay {
     public static void onExternalReenabled() {
         if (pinnedDisabled) {
             pinnedDisabled = false;
+            if (isAnyInjectionActive()) {
+                active = true;
+            }
             MAIN.post(PlaybackOverlay::updateUiOnMainThread);
         }
     }
 
     public static void onVideoStopped() {
-        active = false;
         if (pinnedDisabled) {
-            // Keep compact disabled pill on screen so user can one-tap restore
+            active = false;
             MAIN.post(PlaybackOverlay::updateUiOnMainThread);
             return;
         }
-        MAIN.removeCallbacks(ticker);
-        MAIN.post(PlaybackOverlay::hideOnMainThread);
+        // If disabled externally (not pinned), hide immediately
+        if (VcamConfig.isDisabled()) {
+            active = false;
+            MAIN.removeCallbacks(pendingStopHide);
+            MAIN.removeCallbacks(ticker);
+            MAIN.post(PlaybackOverlay::hideOnMainThread);
+            return;
+        }
+        // Grace period absorbs brief camera switch / resolution reconfigure / Surface handoff
+        MAIN.removeCallbacks(pendingStopHide);
+        MAIN.postDelayed(pendingStopHide, STOP_GRACE_MS);
     }
 
     public static void dismissCompletely() {
         active = false;
         pinnedDisabled = false;
+        MAIN.removeCallbacks(pendingStopHide);
         MAIN.removeCallbacks(ticker);
         MAIN.post(PlaybackOverlay::hideOnMainThread);
     }
 
     private static void onToggleDisableClicked() {
         boolean nowDisabled = !VcamConfig.isDisabled();
+        MAIN.removeCallbacks(pendingStopHide);
         if (nowDisabled) {
             pinnedDisabled = true;
             active = false;
@@ -215,7 +362,7 @@ public class PlaybackOverlay {
                 label = "● 剩 " + formatDuration(remMs) + " / 总 " + formatDuration(totalMs);
                 statusTv.setTextColor(Color.WHITE);
             } else {
-                label = "● 视频播放中";
+                label = "● 正在播放";
                 statusTv.setTextColor(Color.WHITE);
             }
             statusTv.setText(label);
@@ -226,7 +373,47 @@ public class PlaybackOverlay {
         }
 
         root.setVisibility(View.VISIBLE);
-        root.bringToFront();
+        root.setAlpha(1f);
+        if (root.getParent() instanceof ViewGroup) {
+            ViewGroup parent = (ViewGroup) root.getParent();
+            if (parent.getChildCount() > 0 && parent.getChildAt(parent.getChildCount() - 1) != root) {
+                root.bringToFront();
+            }
+        }
+        reclampCurrentPill();
+    }
+
+    private static void reclampCurrentPill() {
+        if (isDraggingNow) return;
+        LinearLayout pill = hudRootRef != null ? hudRootRef.get() : null;
+        if (pill == null || !(pill.getParent() instanceof ViewGroup)) return;
+        ViewGroup parent = (ViewGroup) pill.getParent();
+        int pw = parent.getWidth();
+        int ph = parent.getHeight();
+        int bw = pill.getWidth();
+        int bh = pill.getHeight();
+        if (pw <= 0 || ph <= 0 || bw <= 0 || bh <= 0) return;
+
+        Activity a = resolveForegroundActivity();
+        int minTop = a != null ? getStatusBarHeight(a) : 0;
+        int maxX = Math.max(0, pw - bw);
+        int maxY = Math.max(minTop, ph - bh);
+
+        if (savedFracX >= 0f && savedFracY >= 0f) {
+            float targetX = savedFracX * maxX;
+            float targetY = minTop + savedFracY * Math.max(0, maxY - minTop);
+            pill.setX(Math.max(0f, Math.min(targetX, maxX)));
+            pill.setY(Math.max(minTop, Math.min(targetY, maxY)));
+        } else {
+            float curX = pill.getX();
+            float curY = pill.getY();
+            if (curX < 0f || curX > maxX) {
+                pill.setX(Math.max(0f, Math.min(curX, maxX)));
+            }
+            if (curY < minTop || curY > maxY) {
+                pill.setY(Math.max(minTop, Math.min(curY, maxY)));
+            }
+        }
     }
 
     private static LinearLayout ensureAttached(Activity a) {
@@ -239,11 +426,15 @@ public class PlaybackOverlay {
             FrameLayout root = (FrameLayout) decor;
 
             LinearLayout existing = hudRootRef != null ? hudRootRef.get() : null;
-            if (existing != null && existing.getParent() == root) {
+            if (existing != null && existing.getParent() == root && existing.isAttachedToWindow()) {
                 return existing;
             }
             if (existing != null && existing.getParent() instanceof ViewGroup) {
                 ((ViewGroup) existing.getParent()).removeView(existing);
+            }
+            View oldDecor = watchedDecorRef != null ? watchedDecorRef.get() : null;
+            if (oldDecor != null && oldDecor != root) {
+                try { oldDecor.removeOnLayoutChangeListener(decorLayoutListener); } catch (Throwable ignored) {}
             }
             View byTag = root.findViewWithTag(OVERLAY_TAG);
             if (byTag instanceof ViewGroup) {
@@ -258,11 +449,10 @@ public class PlaybackOverlay {
             lp.topMargin = getStatusBarHeight(a) + dp(a, 10);
             lp.leftMargin = dp(a, 12);
             root.addView(pill, lp);
+            root.addOnLayoutChangeListener(decorLayoutListener);
+            watchedDecorRef = new WeakReference<>(root);
 
-            if (savedX >= 0f && savedY >= 0f) {
-                pill.setX(savedX);
-                pill.setY(savedY);
-            }
+            pill.post(PlaybackOverlay::reclampCurrentPill);
             hudRootRef = new WeakReference<>(pill);
             return pill;
         } catch (Throwable ignored) {
@@ -276,13 +466,14 @@ public class PlaybackOverlay {
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
         box.setPadding(dp(a, 10), dp(a, 5), dp(a, 6), dp(a, 5));
-        box.setElevation(dp(a, 6));
+        box.setElevation(dp(a, 48));
+        box.setTranslationZ(dp(a, 48));
 
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
         bg.setCornerRadius(dp(a, 18));
-        bg.setColor(Color.parseColor("#D40F172A"));
-        bg.setStroke(dp(a, 1), Color.parseColor("#55FFFFFF"));
+        bg.setColor(Color.parseColor("#D90F172A"));
+        bg.setStroke(dp(a, 1), Color.parseColor("#66FFFFFF"));
         box.setBackground(bg);
 
         TextView statusTv = new TextView(a);
@@ -317,7 +508,6 @@ public class PlaybackOverlay {
         closeBtn.setOnClickListener(v -> dismissCompletely());
         box.addView(closeBtn);
 
-        // Drag support on container & status text without interfering with button taps
         final float touchSlop = ViewConfiguration.get(a).getScaledTouchSlop();
         final float[] downRawX = new float[1];
         final float[] downRawY = new float[1];
@@ -341,6 +531,7 @@ public class PlaybackOverlay {
                         float my = event.getRawY() - downRawY[0];
                         if (Math.hypot(mx, my) > touchSlop) {
                             dragging[0] = true;
+                            isDraggingNow = true;
                         }
                     }
                     if (dragging[0]) {
@@ -348,17 +539,21 @@ public class PlaybackOverlay {
                         float newY = event.getRawY() + dY[0];
                         int pw = parent.getWidth();
                         int ph = parent.getHeight();
-                        if (pw > box.getWidth()) {
-                            newX = Math.max(0f, Math.min(newX, pw - box.getWidth()));
-                        }
-                        if (ph > box.getHeight()) {
-                            newY = Math.max(minTop, Math.min(newY, ph - box.getHeight()));
-                        }
+                        int maxX = Math.max(0, pw - box.getWidth());
+                        int maxY = Math.max(minTop, ph - box.getHeight());
+                        newX = Math.max(0f, Math.min(newX, maxX));
+                        newY = Math.max(minTop, Math.min(newY, maxY));
                         box.setX(newX);
                         box.setY(newY);
-                        savedX = newX;
-                        savedY = newY;
+                        savedFracX = maxX > 0 ? (newX / maxX) : 0f;
+                        int rangeY = Math.max(1, maxY - minTop);
+                        savedFracY = Math.max(0f, Math.min(1f, (newY - minTop) / rangeY));
                     }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    dragging[0] = false;
+                    isDraggingNow = false;
                     return true;
                 default:
                     return false;
@@ -383,6 +578,11 @@ public class PlaybackOverlay {
     }
 
     private static void hideOnMainThread() {
+        View oldDecor = watchedDecorRef != null ? watchedDecorRef.get() : null;
+        watchedDecorRef = null;
+        if (oldDecor != null) {
+            try { oldDecor.removeOnLayoutChangeListener(decorLayoutListener); } catch (Throwable ignored) {}
+        }
         LinearLayout root = hudRootRef != null ? hudRootRef.get() : null;
         hudRootRef = null;
         statusViewRef = null;
@@ -425,40 +625,49 @@ public class PlaybackOverlay {
     }
 
     private static Activity resolveForegroundActivity() {
-        Activity a = currentActivityRef != null ? currentActivityRef.get() : null;
-        if (a != null && !a.isFinishing() && !a.isDestroyed()) {
-            return a;
+        // 1. Prefer the most recently resumed live Activity from our lifecycle stack
+        synchronized (STACK_LOCK) {
+            for (int i = resumedStack.size() - 1; i >= 0; i--) {
+                Activity a = resumedStack.get(i).get();
+                if (a != null && !a.isFinishing() && !a.isDestroyed() && a.getWindow() != null) {
+                    return a;
+                }
+            }
         }
+        // 2. Inspect ActivityThread.mActivities for any non-paused foreground Activity
+        Activity fallback = null;
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
             Object at = XposedHelpers.callStaticMethod(atCls, "currentActivityThread");
-            if (at == null) return null;
-            Field fActivities = atCls.getDeclaredField("mActivities");
-            fActivities.setAccessible(true);
-            Object mapObj = fActivities.get(at);
-            if (!(mapObj instanceof Map)) return null;
-            Map<?, ?> activities = (Map<?, ?>) mapObj;
-            Activity fallback = null;
-            for (Object rec : activities.values()) {
-                if (rec == null) continue;
-                Class<?> recCls = rec.getClass();
-                Field fAct = recCls.getDeclaredField("activity");
-                fAct.setAccessible(true);
-                Activity act = (Activity) fAct.get(rec);
-                if (act == null || act.isFinishing() || act.isDestroyed()) continue;
-                fallback = act;
-                Field fPaused = recCls.getDeclaredField("paused");
-                fPaused.setAccessible(true);
-                if (!fPaused.getBoolean(rec)) {
-                    currentActivityRef = new WeakReference<>(act);
-                    return act;
+            if (at != null) {
+                Field fActivities = atCls.getDeclaredField("mActivities");
+                fActivities.setAccessible(true);
+                Object mapObj = fActivities.get(at);
+                if (mapObj instanceof Map) {
+                    Map<?, ?> activities = (Map<?, ?>) mapObj;
+                    for (Object rec : activities.values()) {
+                        if (rec == null) continue;
+                        Class<?> recCls = rec.getClass();
+                        Field fAct = recCls.getDeclaredField("activity");
+                        fAct.setAccessible(true);
+                        Activity act = (Activity) fAct.get(rec);
+                        if (act == null || act.isFinishing() || act.isDestroyed()) continue;
+                        fallback = act;
+                        Field fPaused = recCls.getDeclaredField("paused");
+                        fPaused.setAccessible(true);
+                        if (!fPaused.getBoolean(rec)) {
+                            currentActivityRef = new WeakReference<>(act);
+                            return act;
+                        }
+                    }
                 }
             }
-            if (fallback != null) {
-                currentActivityRef = new WeakReference<>(fallback);
-                return fallback;
-            }
         } catch (Throwable ignored) {}
-        return null;
+        // 3. Fallback to cached Activity reference if still alive
+        Activity cached = currentActivityRef != null ? currentActivityRef.get() : null;
+        if (cached != null && !cached.isFinishing() && !cached.isDestroyed()) {
+            return cached;
+        }
+        return fallback;
     }
 }

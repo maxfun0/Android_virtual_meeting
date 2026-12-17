@@ -44,10 +44,12 @@ public class VcamConfig {
     private static volatile boolean rawPlaySound = false;
     private static volatile boolean rawMicEnabled = false;
     private static volatile boolean rawSensorLand = false;
+    private static volatile boolean rawPreviewRotate = false;
 
     private static volatile boolean playSound = false;
     private static volatile boolean micEnabled = false;
     private static volatile boolean sensorLand = false;
+    private static volatile boolean previewRotate = false;
     private static volatile boolean resumeProgress = false;
     private static volatile long savedProgressUs = 0L;
     private static volatile boolean hasVideo = false;
@@ -136,6 +138,7 @@ public class VcamConfig {
         boolean active = !newDisabled && hasVideo;
         playSound = active && rawPlaySound;
         sensorLand = active && rawSensorLand;
+        previewRotate = active && rawPreviewRotate;
         micEnabled = active && rawMicEnabled;
         AudioInjector.updateNativeMicActive(micEnabled);
         lastRefreshMs = System.currentTimeMillis();
@@ -143,8 +146,9 @@ public class VcamConfig {
         if (prevMic != micEnabled) {
             AudioInjector.onMicSwitchChanged(micEnabled);
         }
-        if (prevPlaySound != playSound) {
-            LocalSoundPlayer.onPlaySoundChanged(playSound);
+        AudioInjector.onLocalMonitorChanged(playSound && micEnabled);
+        if (prevPlaySound != playSound || prevMic != micEnabled) {
+            LocalSoundPlayer.syncState();
         }
         if (prevDisabled != newDisabled) {
             if (newDisabled) {
@@ -189,6 +193,7 @@ public class VcamConfig {
                 hasVideo = hv;
                 rawPlaySound = b.getBoolean(OutProvider.KEY_PLAY_SOUND, false);
                 rawSensorLand = b.getBoolean(OutProvider.KEY_SENSOR_LAND, false);
+                rawPreviewRotate = b.getBoolean(OutProvider.KEY_PREVIEW_ROTATE, false);
                 rawMicEnabled = b.getBoolean(OutProvider.KEY_MIC_ENABLED, false);
                 resumeProgress = b.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false);
                 savedProgressUs = Math.max(0L, b.getLong(OutProvider.KEY_SAVED_POS_US, 0L));
@@ -197,10 +202,12 @@ public class VcamConfig {
                 boolean ps = active && rawPlaySound;
                 playSound = ps;
                 sensorLand = active && rawSensorLand;
+                previewRotate = active && rawPreviewRotate;
                 boolean mic = active && rawMicEnabled;
                 micEnabled = mic;
                 AudioInjector.updateNativeMicActive(mic);
 
+                AudioInjector.onLocalMonitorChanged(ps && mic);
                 if (initialized) {
                     if (prevDisabled != dis) {
                         if (dis) {
@@ -212,8 +219,8 @@ public class VcamConfig {
                     if (prevMic != mic) {
                         AudioInjector.onMicSwitchChanged(mic);
                     }
-                    if (prevPlaySound != ps) {
-                        LocalSoundPlayer.onPlaySoundChanged(ps);
+                    if (prevPlaySound != ps || prevMic != mic || prevDisabled != dis) {
+                        LocalSoundPlayer.syncState();
                     }
                 } else if (ps) {
                     LocalSoundPlayer.syncState();
@@ -275,6 +282,11 @@ public class VcamConfig {
     public static boolean isSensorLand() {
         refreshIfNeeded();
         return sensorLand;
+    }
+
+    public static boolean isPreviewRotate() {
+        refreshIfNeeded();
+        return previewRotate;
     }
 
     public static boolean isResumeProgress() {

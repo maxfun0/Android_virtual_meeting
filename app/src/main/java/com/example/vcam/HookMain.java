@@ -478,9 +478,13 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             || cam.equals(start_preview_camera)
                             || cam.equals(camera_onPreviewFrame)
                             || cam.equals(mcamera1))) {
+                        if (cam.equals(origin_preview_camera)) origin_preview_camera = null;
+                        if (cam.equals(start_preview_camera)) start_preview_camera = null;
+                        if (cam.equals(camera_onPreviewFrame)) camera_onPreviewFrame = null;
+                        if (cam.equals(mcamera1)) mcamera1 = null;
                         LocalSoundPlayer.onVideoStopped();
                         ScreenKeepAwake.onVideoStopped();
-        PlaybackOverlay.onVideoStopped();
+                        PlaybackOverlay.onVideoStopped();
                     }
                 }
             });
@@ -938,7 +942,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             if (wrapped == null) {
                                 wrapped = new android.hardware.SensorEventListener() {
                                     @Override public void onSensorChanged(android.hardware.SensorEvent e) {
-                                        if (!VcamConfig.isSensorLand()) {
+                                        boolean wantSensorLand = VcamConfig.isSensorLand();
+                                        boolean wantPreviewRotate = VcamConfig.isPreviewRotate();
+                                        if (!wantSensorLand && !wantPreviewRotate) {
                                             listener.onSensorChanged(e);
                                             return;
                                         }
@@ -954,9 +960,15 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                                 } else if (ax > 4f && ax > ay * 1.3f) {
                                                     deviceOrientation = e.values[0] >= 0 ? 1 : 2;
                                                 }
-                                                e.values[0] = 9.81f;
-                                                e.values[1] = 0f;
-                                                e.values[2] = 0f;
+                                                // Only spoof orientation while our camera is actually active
+                                                // (or opening), so watching a shared screen never fakes landscape.
+                                                boolean cameraLive = isCameraCurrentlyActive()
+                                                        || (System.currentTimeMillis() - lastOpenCameraMs) < 3000L;
+                                                if (wantSensorLand && cameraLive) {
+                                                    e.values[0] = 9.81f;
+                                                    e.values[1] = 0f;
+                                                    e.values[2] = 0f;
+                                                }
                                             }
                                         } catch (Throwable ignored) {}
                                         listener.onSensorChanged(e);
@@ -1066,11 +1078,14 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
 
 
-    // Only one reader surface feeds both send and local preview;
-    // Tencent renders preview rotated from the spoofed sensor.
-    // Actively counter-rotate the preview view itself.
+    // Opt-in local preview counter-rotation (default OFF via KEY_PREVIEW_ROTATE).
+    // Previously this ran unconditionally whenever sensor_land was enabled and
+    // rotated the largest SurfaceView/TextureView by -90 deg / 1.7x, which also
+    // caught remote shared-screen / PPT views in Tencent Meeting.
     private void hookPreviewViewRotation(ClassLoader cl) {
         try {
+            final java.util.Set<android.view.View> rotatedViews =
+                    java.util.Collections.newSetFromMap(new java.util.WeakHashMap<android.view.View, Boolean>());
             XC_MethodHook scan = new XC_MethodHook() {
                 @Override protected void afterHookedMethod(MethodHookParam param) {
                     previewScanActivity = new java.lang.ref.WeakReference<>(
@@ -1079,18 +1094,16 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     previewScanRunning = true;
                     final android.os.Handler h =
                             new android.os.Handler(android.os.Looper.getMainLooper());
-                    // Keep scanning: toggling camera recreates the
-                    // preview view, one-shot delays miss it. One loop
-                    // only: starting one per onResume would stack up
-                    // a new tree traversal every second each time the
-                    // user switches apps and back.
                     final Runnable[] loop = new Runnable[1];
-                    final boolean[] transformed = new boolean[]{false};
                     loop[0] = () -> {
                         h.postDelayed(loop[0], 1000);
-                        boolean active = VcamConfig.isSensorLand();
-                        if (!active && !transformed[0]) return;
+                        boolean active = VcamConfig.isPreviewRotate() && isCameraCurrentlyActive();
+                        if (!active && rotatedViews.isEmpty()) return;
                         try {
+                            if (!active) {
+                                restoreRotatedViews(rotatedViews, null);
+                                return;
+                            }
                             android.app.Activity a = previewScanActivity == null
                                     ? null : previewScanActivity.get();
                             if (a == null || a.isFinishing() || a.isDestroyed()) return;
@@ -1100,44 +1113,32 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             android.view.View best = null;
                             long bestArea = 0;
                             for (android.view.View v : views) {
-                                if (!v.isShown()) continue;
+                                if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                                if (isLikelySharedOrRemoteView(v)) continue;
                                 long area = (long) v.getWidth() * v.getHeight();
                                 if (area > bestArea) { bestArea = area; best = v; }
                             }
-                            if (!active) {
-                                // Restore preview view when module is disabled or sensor_land is turned off
-                                if (best != null && (best.getRotation() != 0f
-                                        || best.getScaleX() != 1f || best.getScaleY() != 1f)) {
-                                    best.setRotation(0f);
-                                    best.setScaleX(1f);
-                                    best.setScaleY(1f);
-                                }
-                                transformed[0] = false;
-                                return;
-                            }
-                            // Only touch the view when something drifted,
-                            // so the per-second scan does not invalidate
-                            // the preview every tick.
-                            // Portrait: counter-rotate and enlarge.
-                            // Landscape matching the spoofed +x: Tencent
-                            // already renders it upright, leave it alone.
-                            // Opposite landscape: rendered 180 degrees
-                            // off, rotate the view half a turn.
+                            // Restore any previously rotated view that is no longer the selected target
+                            restoreRotatedViews(rotatedViews, best);
+                            if (best == null) return;
                             float wantRotation = deviceOrientation == 0 ? -90f
                                     : deviceOrientation == 2 ? 180f : 0f;
                             float wantScale = deviceOrientation == 0 ? 1.7f : 1f;
-                            if (best != null && best.getWidth() > 0
-                                    && (best.getRotation() != wantRotation
-                                            || best.getScaleX() != wantScale
-                                            || best.getScaleY() != wantScale
-                                            || best.getPivotX() != best.getWidth() / 2f
-                                            || best.getPivotY() != best.getHeight() / 2f)) {
+                            if (best.getRotation() != wantRotation
+                                    || best.getScaleX() != wantScale
+                                    || best.getScaleY() != wantScale
+                                    || best.getPivotX() != best.getWidth() / 2f
+                                    || best.getPivotY() != best.getHeight() / 2f) {
                                 best.setPivotX(best.getWidth() / 2f);
                                 best.setPivotY(best.getHeight() / 2f);
                                 best.setRotation(wantRotation);
                                 best.setScaleX(wantScale);
                                 best.setScaleY(wantScale);
-                                transformed[0] = (wantRotation != 0f || wantScale != 1f);
+                            }
+                            if (wantRotation != 0f || wantScale != 1f) {
+                                rotatedViews.add(best);
+                            } else {
+                                rotatedViews.remove(best);
                             }
                         } catch (Throwable ignored) {}
                     };
@@ -1146,6 +1147,60 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             };
             XposedHelpers.findAndHookMethod("android.app.Activity", cl, "onResume", scan);
         } catch (Throwable ignored) {}
+    }
+
+    private void restoreRotatedViews(java.util.Set<android.view.View> rotatedViews, android.view.View keep) {
+        java.util.Iterator<android.view.View> it = rotatedViews.iterator();
+        while (it.hasNext()) {
+            android.view.View v = it.next();
+            if (v == null) {
+                it.remove();
+                continue;
+            }
+            if (v == keep) continue;
+            try {
+                if (v.getRotation() != 0f || v.getScaleX() != 1f || v.getScaleY() != 1f) {
+                    v.setRotation(0f);
+                    v.setScaleX(1f);
+                    v.setScaleY(1f);
+                }
+            } catch (Throwable ignored) {}
+            it.remove();
+        }
+    }
+
+    private boolean isLikelySharedOrRemoteView(android.view.View view) {
+        android.view.View cur = view;
+        String[] exclude = {
+                "screenshare", "sharescreen", "share_view", "shareview", "docshare",
+                "whiteboard", "ppt", "pdf", "slide", "annot", "presenter", "remote_video", "remoteview"
+        };
+        for (int depth = 0; cur != null && depth < 5; depth++) {
+            try {
+                String cls = cur.getClass().getName().toLowerCase(java.util.Locale.US);
+                for (String kw : exclude) {
+                    if (cls.contains(kw)) return true;
+                }
+                CharSequence desc = cur.getContentDescription();
+                if (desc != null) {
+                    String d = desc.toString().toLowerCase(java.util.Locale.US);
+                    if (d.contains("共享") || d.contains("分享") || d.contains("白板")) return true;
+                    for (String kw : exclude) {
+                        if (d.contains(kw)) return true;
+                    }
+                }
+                int id = cur.getId();
+                if (id != android.view.View.NO_ID && id != 0 && cur.getResources() != null) {
+                    String name = cur.getResources().getResourceEntryName(id).toLowerCase(java.util.Locale.US);
+                    for (String kw : exclude) {
+                        if (name.contains(kw)) return true;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        }
+        return false;
     }
 
     private void collectPreviewViews(android.view.View v, java.util.List<android.view.View> out) {
@@ -1285,6 +1340,13 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         return reader0Decoding != null || reader1Decoding != null
                 || preview0Playing != null || preview1Playing != null
                 || !readerDecoders.isEmpty();
+    }
+
+    static boolean isCameraCurrentlyActive() {
+        return hasActiveVirtualVideo()
+                || activeCameraDevice != null
+                || camera_onPreviewFrame != null
+                || start_preview_camera != null;
     }
 
     static boolean hasValidReaderSurface() {
@@ -1457,6 +1519,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
             if (reader0Done && reader1Done && preview0Done && preview1Done && extraDone
                     && hasActiveVirtualVideo()) {
+                PlaybackOverlay.ensureVisibleIfActive();
                 return;
             }
 

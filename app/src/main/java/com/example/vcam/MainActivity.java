@@ -44,6 +44,7 @@ public class MainActivity extends Activity {
 
     private Switch resume_progress_switch;
     private Switch sensor_land_switch;
+    private Switch preview_rotate_switch;
     private Switch disable_switch;
     private Switch play_sound_switch;
     private Switch mic_audio_switch;
@@ -212,6 +213,7 @@ public class MainActivity extends Activity {
 
         resume_progress_switch = findViewById(R.id.resume_progress_switch);
         sensor_land_switch = findViewById(R.id.sensor_land_switch);
+        preview_rotate_switch = findViewById(R.id.preview_rotate_switch);
         disable_switch = findViewById(R.id.switch2);
         play_sound_switch = findViewById(R.id.switch3);
         mic_audio_switch = findViewById(R.id.switch6);
@@ -239,7 +241,14 @@ public class MainActivity extends Activity {
         sensor_land_switch.setOnCheckedChangeListener((btn, b) -> {
             if (!btn.isPressed()) return;
             setPrefFlag(OutProvider.KEY_SENSOR_LAND, b);
-            Toast.makeText(this, b ? "已开启传感器伪装横屏" : "已关闭传感器伪装横屏",
+            Toast.makeText(this, b ? "已开启传感器伪装横屏（仅开摄像头时生效）" : "已关闭传感器伪装横屏",
+                    Toast.LENGTH_SHORT).show();
+        });
+
+        preview_rotate_switch.setOnCheckedChangeListener((btn, b) -> {
+            if (!btn.isPressed()) return;
+            setPrefFlag(OutProvider.KEY_PREVIEW_ROTATE, b);
+            Toast.makeText(this, b ? "已开启本地预览反旋转（看共享屏幕建议关闭）" : "已关闭本地预览反旋转",
                     Toast.LENGTH_SHORT).show();
         });
 
@@ -280,24 +289,14 @@ public class MainActivity extends Activity {
 
         play_sound_switch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (compoundButton.isPressed()) {
-                SharedPreferences.Editor ed = prefs().edit().putBoolean(OutProvider.KEY_PLAY_SOUND, b);
-                if (b) {
-                    ed.putBoolean(OutProvider.KEY_MIC_ENABLED, false);
-                }
-                ed.commit();
-                notifyConfigChanged();
+                setPrefFlag(OutProvider.KEY_PLAY_SOUND, b);
                 sync_statue_with_prefs();
             }
         });
 
         mic_audio_switch.setOnCheckedChangeListener((compoundButton, b) -> {
             if (compoundButton.isPressed()) {
-                SharedPreferences.Editor ed = prefs().edit().putBoolean(OutProvider.KEY_MIC_ENABLED, b);
-                if (b) {
-                    ed.putBoolean(OutProvider.KEY_PLAY_SOUND, false);
-                }
-                ed.commit();
-                notifyConfigChanged();
+                setPrefFlag(OutProvider.KEY_MIC_ENABLED, b);
                 sync_statue_with_prefs();
             }
         });
@@ -863,6 +862,7 @@ public class MainActivity extends Activity {
         SharedPreferences sp = prefs();
         if (resume_progress_switch != null) resume_progress_switch.setChecked(sp.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false));
         if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
+        if (preview_rotate_switch != null) preview_rotate_switch.setChecked(sp.getBoolean(OutProvider.KEY_PREVIEW_ROTATE, false));
         if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
         if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
         if (mic_audio_switch != null) mic_audio_switch.setChecked(sp.getBoolean(OutProvider.KEY_MIC_ENABLED, false));

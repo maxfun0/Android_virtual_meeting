@@ -27,6 +27,7 @@ public class OutProvider extends ContentProvider {
     public static final String KEY_PLAY_SOUND = "play_sound";
     public static final String KEY_MIC_ENABLED = "mic_enabled";
     public static final String KEY_SENSOR_LAND = "sensor_land";
+    public static final String KEY_PREVIEW_ROTATE = "preview_rotate";
     public static final String KEY_RESUME_PROGRESS = "resume_progress";
     public static final String KEY_SAVED_POS_US = "saved_pos_us";
 
@@ -53,6 +54,7 @@ public class OutProvider extends ContentProvider {
             b.putBoolean(KEY_PLAY_SOUND, sp.getBoolean(KEY_PLAY_SOUND, false));
             b.putBoolean(KEY_MIC_ENABLED, sp.getBoolean(KEY_MIC_ENABLED, false));
             b.putBoolean(KEY_SENSOR_LAND, sp.getBoolean(KEY_SENSOR_LAND, false));
+            b.putBoolean(KEY_PREVIEW_ROTATE, sp.getBoolean(KEY_PREVIEW_ROTATE, false));
             b.putBoolean(KEY_RESUME_PROGRESS, sp.getBoolean(KEY_RESUME_PROGRESS, false));
             b.putLong(KEY_SAVED_POS_US, sp.getLong(KEY_SAVED_POS_US, 0L));
             b.putBoolean("has_video", findMediaFile("virtual.mp4") != null);
