@@ -38,8 +38,27 @@ public class LocalSoundPlayer {
     }
 
     public static void onVideoStopped() {
+        long pos = getCurrentPositionUs();
+        if (pos > 0L) {
+            MediaSyncClock.saveProgressNow(pos);
+        }
         videoSessionActive = false;
         stopInternal();
+    }
+
+    public static void seekToUs(long posUs) {
+        synchronized (LOCK) {
+            if (player != null && prepared) {
+                try {
+                    int targetMs = (int) Math.max(0L, posUs / 1000L);
+                    int durMs = player.getDuration();
+                    if (durMs <= 0 || targetMs < durMs) {
+                        player.seekTo(targetMs);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
     }
 
     public static void onPlaySoundChanged(boolean enabled) {

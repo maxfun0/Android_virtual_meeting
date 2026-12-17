@@ -59,6 +59,7 @@ public class AudioInjector {
     private static volatile Thread decodeThread = null;
     private static volatile boolean running = false;
     private static volatile boolean resetRequested = false;
+    private static volatile long pendingSeekUs = 0L;
 
     private static volatile int targetSampleRate = 16000;
     private static volatile int targetChannels = 1;
@@ -233,6 +234,11 @@ public class AudioInjector {
     }
 
     public static void seekToStart() {
+        seekToUs(0L);
+    }
+
+    public static void seekToUs(long posUs) {
+        pendingSeekUs = Math.max(0L, posUs);
         if (running) {
             resetRequested = true;
             resetSeq.incrementAndGet();
@@ -745,14 +751,24 @@ public class AudioInjector {
                 decoder.configure(format, null, null, 0);
                 decoder.start();
 
-                // If video is already playing, seek straight to the current video timestamp for instant lip-sync
+                // Align initial audio start position:
+                // 1) If video is actively running, snap to live video PTS for lip-sync.
+                // 2) Else if "继续上次进度播放" is ON, resume from saved progress.
                 long skipUntilUs = -1L;
                 long recentVidUs = MediaSyncClock.getRecentVideoPtsUs();
+                long initialTargetUs = 0L;
                 if (recentVidUs > 150_000L) {
-                    long seekTargetUs = recentVidUs + 30_000L; // +30ms decode startup lead
-                    extractor.seekTo(seekTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-                    skipUntilUs = seekTargetUs;
-                    logInfo("sync audio start to running video at " + (seekTargetUs / 1000) + "ms");
+                    initialTargetUs = recentVidUs + 30_000L;
+                } else if (VcamConfig.isResumeProgress()) {
+                    long savedUs = MediaSyncClock.getResumeStartUs();
+                    if (savedUs > 150_000L) {
+                        initialTargetUs = savedUs;
+                    }
+                }
+                if (initialTargetUs > 150_000L) {
+                    extractor.seekTo(initialTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                    skipUntilUs = initialTargetUs;
+                    logInfo("sync audio start to " + (initialTargetUs / 1000) + "ms");
                 }
 
                 dsp.resetState();
@@ -765,14 +781,21 @@ public class AudioInjector {
                 // Keep extractor + decoder open across loops (instant flush, zero dropout!)
                 while (running) {
                     if (resetRequested) {
+                        long targetSeekUs = pendingSeekUs;
+                        pendingSeekUs = 0L;
                         resetRequested = false;
                         pcmQueue.clear();
                         resetSeq.incrementAndGet();
-                        extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                        if (targetSeekUs > 150_000L) {
+                            extractor.seekTo(targetSeekUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+                            skipUntilUs = targetSeekUs;
+                        } else {
+                            extractor.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+                            skipUntilUs = -1L;
+                        }
                         decoder.flush();
                         dsp.resetState();
                         loopEpoch++;
-                        skipUntilUs = -1L;
                         inputEOS = false;
                         outputEOS = false;
                     }

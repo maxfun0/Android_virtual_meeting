@@ -35,9 +35,15 @@ public class VideoToFrames implements Runnable {
     private Thread childThread;
     private Surface play_surf;
     private int rotationDegrees = 0;
+    private long startPositionUs = 0L;
+    private volatile long lastRenderedPtsUsField = 0L;
 
     public void setRotationDegrees(int d) {
         rotationDegrees = d;
+    }
+
+    public void setStartPositionUs(long posUs) {
+        startPositionUs = Math.max(0L, posUs);
     }
 
     private Callback callback;
@@ -122,6 +128,9 @@ public class VideoToFrames implements Runnable {
             decodeLoop(decoder, extractor, durationUs);
         } catch (Throwable ignored) {
         } finally {
+            if (lastRenderedPtsUsField > 0L) {
+                MediaSyncClock.saveProgressNow(lastRenderedPtsUsField);
+            }
             try { if (decoder != null) { decoder.stop(); decoder.release(); } } catch (Throwable ignored) {}
             try { if (extractor != null) { extractor.release(); } } catch (Throwable ignored) {}
         }
@@ -148,15 +157,21 @@ public class VideoToFrames implements Runnable {
         long catchUpTargetUs = -1L;
         int outputFrameCount = 0;
 
-        // If audio injection is already playing mid-video when camera starts, snap directly to audio PTS
-        if (MediaSyncClock.isAudioActive()) {
+        // Honor requested start position (0 = 从头播放, >0 = 继续上次进度播放)
+        long initTargetUs = startPositionUs;
+        if (VcamConfig.isResumeProgress() && MediaSyncClock.isAudioActive()) {
             long audioPts = MediaSyncClock.getAudioMasterPtsUs();
             if (audioPts > 200_000L) {
-                extractor.seekTo(audioPts, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
-                catchUpTargetUs = audioPts;
+                initTargetUs = audioPts;
                 wasAudioMaster = true;
                 myAudioEpoch = MediaSyncClock.getAudioEpoch();
             }
+        }
+        if (initTargetUs > 100_000L && (durationUs <= 0L || initTargetUs < durationUs - 300_000L)) {
+            extractor.seekTo(initTargetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+            catchUpTargetUs = initTargetUs;
+            lastRenderedPtsUs = initTargetUs;
+            lastRenderedPtsUsField = initTargetUs;
         }
 
         while (!stopDecode) {
@@ -285,6 +300,7 @@ public class VideoToFrames implements Runnable {
                         break;
                     }
                     lastRenderedPtsUs = framePtsUs;
+                    lastRenderedPtsUsField = framePtsUs;
                     MediaSyncClock.onVideoFrame(lastRenderedPtsUs, durationUs);
                 } else {
                     decoder.releaseOutputBuffer(outputBufferId, false);

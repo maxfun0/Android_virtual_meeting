@@ -1,35 +1,39 @@
-# android_virtual_cam（4.44）
+# android_virtual_cam（4.45）
 
-基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.44（versionCode 72）**。  
+基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.45（versionCode 73）**。  
 包名 `com.example.vcam`，compileSdk 31，targetSdk 35，minSdk 21，AGP 7.1.0，Gradle 7.2，JDK 11，NDK/CMake + ShadowHook (`arm64-v8a`)。
 
 ## 主要功能
 
-1. **虚拟摄像头替换（Camera1 / Camera2）**
+1. **导入素材与内置视频预览**
    - 导入视频一律原样保存，不转码、不旋转、不修改原文件；素材保存在模块内部 `files/out/virtual.mp4`，并通过 `OutProvider` 自动同步至目标应用私有目录。
-   - 支持 **「传感器伪装横屏」** 方向修正与本地预览反旋转补偿（`PreviewRotator` + 视图旋转补偿）：竖持手机时对方画面方向正常，本地预览同步适配；开启 **「临时关闭模块」** 或未导入视频时自动失效并复位预览视图，不影响真实摄像头方向。
-2. **本地外放视频声音（`LocalSoundPlayer`）**
-   - 独立本地音频播放通道，兼容仅使用 Camera2 `ImageReader` 采集的会议软件（如腾讯会议），开启 **「播放视频声音」** 后可直接在本机扬声器/耳机听到视频声音，并与 `MediaSyncClock` 保持音画同步，支持会议中实时热开关。
-3. **虚拟麦克风音频注入（Native + Java 四路覆盖）**
-   - 集成 ShadowHook Native Hook，覆盖现代会议与 RTC 应用的 **OpenSL ES (`libOpenSLES.so`)**、**AAudio (`libaaudio.so`)**、**Native AudioRecord (`libaudioclient.so`)** 以及 **Java `AudioRecord.read`** 全部重载，支持 `PCM_16BIT` / `PCM_FLOAT` / `PCM_32BIT` / `PCM_8BIT`。
-   - 内置 24 抽头 64 相位 Blackman-Sinc 连续多相抗混叠重采样器（`AudioDsp`）、反相防抵消单声道混缩、平滑包络 AGC + 软拐点限幅与 5ms 淡入。
+   - 导入后可在模块主界面直接**预览播放视频**（支持点击画面或按钮播放/暂停、进度条拖动定位、有声/静音切换，自动保持原始宽高比，离开界面自动暂停）。
+2. **自定义开启视频时的播放起点（续播 / 从头播放）**
+   - 新增 **「继续上次进度播放」** 开关：
+     - **关闭（默认）**：目标应用每次重新打开摄像头时，视频画面与音频均从 `00:00` 重新开始播放。
+     - **开启**：目标应用关闭再重新打开摄像头（或重启后再次开摄像头）时，自动从上次保存的进度继续播放，音画同步续播；导入新视频或清除素材时自动将进度归零。
+3. **虚拟摄像头替换（Camera1 / Camera2）**
+   - 支持 **「传感器伪装横屏」** 方向修正与本地预览反旋转补偿（`PreviewRotator` + 视图旋转补偿）：竖持手机时对方画面方向正常，本地预览同步适配；开启 **「临时关闭模块」** 或未导入视频时自动失效并复位预览视图。
+   - 安全挂钩 `CameraDevice.close()`，目标应用关闭摄像头时自动释放解码器与本地音频并保存进度。
+4. **本地外放视频声音（`LocalSoundPlayer`）**
+   - 独立本地音频播放通道，兼容仅使用 Camera2 `ImageReader` 采集的会议软件（如腾讯会议），开启 **「播放视频声音」** 后可直接在本机扬声器/耳机听到视频声音，支持会议中实时热开关。
+5. **虚拟麦克风音频注入（Native + Java 四路覆盖）**
+   - 集成 ShadowHook Native Hook，覆盖 **OpenSL ES (`libOpenSLES.so`)**、**AAudio (`libaaudio.so`)**、**Native AudioRecord (`libaudioclient.so`)** 与 **Java `AudioRecord.read`** 全部重载，内置 24 抽头 64 相位 Blackman-Sinc 连续多相抗混叠重采样器、平滑包络 AGC + 软拐点限幅与 5ms 淡入。
    - 会议中支持**实时热切换**虚拟音源与真实麦克风，无需重启目标应用。
-4. **音画同步与无缝循环（`MediaSyncClock`）**
-   - 基于 `SystemClock.elapsedRealtimeNanos()` 的共享单调主时钟：开启麦克风注入时以硬件音频消耗节奏为主时钟，开启本地播放声音时与 `LocalSoundPlayer` 对齐，音频与视频均采用单次 `MediaCodec` 配置 + 片尾 `flush()` 无缝循环。
-5. **无 `.jpg` 标记文件开关**
-   - 所有模块开关均保存在模块私有 `SharedPreferences ("vcam_prefs")`，经 `OutProvider`（`getFlags`）与 `com.example.vcam.CONFIG_CHANGED` 广播实时同步到目标进程，不在 `/DCIM/Camera1/` 生成任何 `.jpg` 标记文件。
+6. **无 `.jpg` 标记文件开关**
+   - 所有模块开关与进度记忆均保存在模块私有 `SharedPreferences ("vcam_prefs")`，经 `OutProvider` 与广播实时同步到目标进程，不在 `/DCIM/Camera1/` 生成任何 `.jpg` 标记文件。
 
 ## 使用方法
 
 1. 安装模块并在 **LSPosed** 中启用，作用域勾选目标会议软件（如腾讯会议 `com.tencent.wemeet.app`，保持其子进程勾选）。
 2. 在系统应用设置中允许 VCAM 后台运行/关联启动，确保目标进程可随时通过 `OutProvider` 读取开关与素材。
-3. 打开 VCAM，点击 **「导入视频」** 选择带音轨的 MP4 素材（点击 **「清除素材」** 可清空已导入文件）。
+3. 打开 VCAM，点击 **「导入视频」** 选择带音轨的 MP4 素材；导入完成后可直接在卡片中点击播放预览画面与声音。
 4. 按需配置开关：
-   - **传感器伪装横屏**：竖拿手机对方看到画面横躺时开启（仅模块启用且有素材时生效；临时关闭模块时自动停用）。
-   - **临时关闭模块**：一键直通真实摄像头与真实麦克风，同时自动暂停传感器伪装、本地播放与麦克风注入。
-   - **播放视频声音**：通过手机本地扬声器/耳机播放视频声音（与麦克风注入互斥，支持会议中实时开关）。
-   - **把视频声音替换进麦克风**：将 `virtual.mp4` 音轨实时注入目标应用麦克风（开启时自动关闭本地播放声音防止回声；关闭后约 1 秒内切回真实麦克风）。
-5. 建议在会议软件音频设置中将 AI 强降噪调为「弱」或开启「音乐模式 / 原始声音」，以获得更完整的背景音与人声保真度。
+   - **继续上次进度播放**：开启后每次重开摄像头从上次进度续播；关闭则每次从头播放。
+   - **传感器伪装横屏**：竖拿手机对方看到画面横躺时开启（仅模块启用且有素材时生效）。
+   - **临时关闭模块**：一键直通真实摄像头与真实麦克风。
+   - **播放视频声音**：通过手机本地扬声器/耳机播放视频声音（与麦克风注入互斥）。
+   - **把视频声音替换进麦克风**：将 `virtual.mp4` 音轨实时注入目标应用麦克风（开启时自动关闭本地播放声音防止回声）。
 
 ## 构建
 
@@ -37,4 +41,4 @@
 ./gradlew assembleDebug
 ```
 
-工程已包含 `.github/workflows/build.yml`，推送至 `main` / `master` 分支即可通过 GitHub Actions 自动拉取 NDK 21.4 与 CMake 3.18.1 编译输出 `app-debug.apk`（无需打包 ffmpeg）。
+工程已包含 `.github/workflows/build.yml`，推送至 `main` / `master` 分支即可通过 GitHub Actions 自动拉取 NDK 21.4 与 CMake 3.18.1 编译输出 `app-debug.apk`。

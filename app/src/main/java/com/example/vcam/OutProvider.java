@@ -16,9 +16,8 @@ import java.io.File;
 import java.io.FileNotFoundException;
 
 /**
- * Serves imported media (virtual.mp4 / 1000.bmp) and live module switch states
- * backed by SharedPreferences ("vcam_prefs") to hooked processes without using
- * any .jpg flag files or requiring target app storage permissions.
+ * Serves imported media (virtual.mp4 / 1000.bmp), live module switch states,
+ * and persisted playback progress backed by SharedPreferences ("vcam_prefs").
  */
 public class OutProvider extends ContentProvider {
 
@@ -27,6 +26,8 @@ public class OutProvider extends ContentProvider {
     public static final String KEY_PLAY_SOUND = "play_sound";
     public static final String KEY_MIC_ENABLED = "mic_enabled";
     public static final String KEY_SENSOR_LAND = "sensor_land";
+    public static final String KEY_RESUME_PROGRESS = "resume_progress";
+    public static final String KEY_SAVED_POS_US = "saved_pos_us";
 
     private File findMediaFile(String name) {
         if (name == null || (!name.equals("virtual.mp4") && !name.equals("1000.bmp"))) {
@@ -43,15 +44,35 @@ public class OutProvider extends ContentProvider {
 
     @Override
     public Bundle call(String method, String arg, Bundle extras) {
-        if ("getFlags".equals(method) && getContext() != null) {
+        if (getContext() == null) return super.call(method, arg, extras);
+        if ("getFlags".equals(method)) {
             SharedPreferences sp = getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
             Bundle b = new Bundle();
             b.putBoolean(KEY_DISABLED, sp.getBoolean(KEY_DISABLED, false));
             b.putBoolean(KEY_PLAY_SOUND, sp.getBoolean(KEY_PLAY_SOUND, false));
             b.putBoolean(KEY_MIC_ENABLED, sp.getBoolean(KEY_MIC_ENABLED, false));
             b.putBoolean(KEY_SENSOR_LAND, sp.getBoolean(KEY_SENSOR_LAND, false));
+            b.putBoolean(KEY_RESUME_PROGRESS, sp.getBoolean(KEY_RESUME_PROGRESS, false));
+            b.putLong(KEY_SAVED_POS_US, sp.getLong(KEY_SAVED_POS_US, 0L));
             b.putBoolean("has_video", findMediaFile("virtual.mp4") != null);
             return b;
+        }
+        if ("saveProgress".equals(method)) {
+            long posUs = 0L;
+            if (extras != null) {
+                posUs = extras.getLong(KEY_SAVED_POS_US, 0L);
+            } else if (arg != null) {
+                try {
+                    posUs = Long.parseLong(arg);
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            if (posUs < 0L) posUs = 0L;
+            getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                    .edit()
+                    .putLong(KEY_SAVED_POS_US, posUs)
+                    .apply();
+            return new Bundle();
         }
         return super.call(method, arg, extras);
     }

@@ -135,6 +135,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     public static Class c2_state_callback;
     private static final java.util.Set<Class<?>> hookedCameraDeviceClasses =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+    private static final java.util.Set<Class<?>> hookedSessionCallbackClasses =
+            java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
+    private static volatile CameraDevice activeCameraDevice = null;
+    private static volatile boolean videoSessionPrepared = false;
+    private static volatile long currentSessionStartUs = 0L;
     public Context toast_content;
 
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Exception {
@@ -386,7 +391,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 is_someone_playing = false;
-                if (!MediaSyncClock.isAudioActive()) AudioInjector.seekToStart();
+                videoSessionPrepared = false;
+                final long c1StartUs = prepareVideoSessionStart();
                 LocalSoundPlayer.onVideoStarted();
                 start_preview_camera = (Camera) param.thisObject;
                 if (ori_holder != null) {
@@ -408,6 +414,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     mplayer1.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
                         public void onPrepared(MediaPlayer mp) {
+                            int ms = (int) (c1StartUs / 1000L);
+                            if (ms > 100 && ms < mp.getDuration()) mp.seekTo(ms);
                             mplayer1.start();
                         }
                     });
@@ -444,6 +452,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     mMediaPlayer.setOnPreparedListener(new MediaPlayer.OnPreparedListener() {
                         @Override
                         public void onPrepared(MediaPlayer mp) {
+                            int ms = (int) (c1StartUs / 1000L);
+                            if (ms > 100 && ms < mp.getDuration()) mp.seekTo(ms);
                             mMediaPlayer.start();
                         }
                     });
@@ -591,6 +601,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 VideoToFrames extraDec = readerDecoders.remove(rm_surf);
                 if (extraDec != null) {
                     try { extraDec.stopDecode(); } catch (Throwable ignored) {}
+                }
+                if (reader0Decoding == null && reader1Decoding == null
+                        && preview0Playing == null && preview1Playing == null
+                        && readerDecoders.isEmpty()) {
+                    videoSessionPrepared = false;
+                    LocalSoundPlayer.onVideoStopped();
                 }
 
                 
@@ -1100,6 +1116,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (dest.exists()) dest.delete();
             if (!tmp.renameTo(dest)) throw new IOException("rename failed");
             video_path = dir.getAbsolutePath() + "/";
+            if ("virtual.mp4".equals(name)) {
+                MediaSyncClock.resetSavedProgress();
+            }
             
             
         } catch (Throwable th) {
@@ -1112,7 +1131,35 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         return VcamConfig.isDisabled();
     }
 
+    /**
+     * Computes & applies the start position for a newly opened virtual video session:
+     * - If "继续上次进度播放" is ON: resumes from MediaSyncClock.getResumeStartUs()
+     * - If OFF ("从头播放"): resets video, mic audio, and local speaker audio cleanly to 00:00
+     */
+    private long prepareVideoSessionStart() {
+        if (videoSessionPrepared) {
+            return currentSessionStartUs;
+        }
+        videoSessionPrepared = true;
+        VcamConfig.forceRefresh();
+        if (VcamConfig.isResumeProgress()) {
+            long resumeUs = MediaSyncClock.getResumeStartUs();
+            currentSessionStartUs = resumeUs;
+            MediaSyncClock.anchorPosition(resumeUs);
+            return resumeUs;
+        } else {
+            currentSessionStartUs = 0L;
+            MediaSyncClock.resetToStart();
+            AudioInjector.seekToUs(0L);
+            LocalSoundPlayer.seekToUs(0L);
+            return 0L;
+        }
+    }
+
     private void stopAllPlayers() {
+        MediaSyncClock.saveCurrentProgressNow();
+        videoSessionPrepared = false;
+        currentSessionStartUs = 0L;
         try { if (c2_hw_decode_obj != null) { c2_hw_decode_obj.stopDecode(); c2_hw_decode_obj = null; } } catch (Throwable ignored) {}
         try { if (c2_hw_decode_obj_1 != null) { c2_hw_decode_obj_1.stopDecode(); c2_hw_decode_obj_1 = null; } } catch (Throwable ignored) {}
         synchronized (readerDecoders) {
@@ -1184,6 +1231,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 }
             }
         } catch (Throwable ignored) {}
+        boolean hadActiveDecoder = (reader0Decoding != null || reader1Decoding != null
+                || preview0Playing != null || preview1Playing != null || !readerDecoders.isEmpty());
+        if (!hadActiveDecoder) {
+            videoSessionPrepared = false;
+        }
+        long startUs = prepareVideoSessionStart();
         boolean newDecoderStarted = false;
 
         if (c2_reader_Surfcae != null && !c2_reader_Surfcae.equals(reader0Decoding)) {
@@ -1200,7 +1253,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     c2_hw_decode_obj.setSaveFrames("null", OutputImageFormat.NV21);
                 }
                 c2_hw_decode_obj.set_surfcae(c2_reader_Surfcae);
-                
+                c2_hw_decode_obj.setStartPositionUs(startUs);
                 c2_hw_decode_obj.decode(video_path + "virtual.mp4");
                 reader0Decoding = c2_reader_Surfcae;
                 newDecoderStarted = true;
@@ -1223,7 +1276,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     c2_hw_decode_obj_1.setSaveFrames("null", OutputImageFormat.NV21);
                 }
                 c2_hw_decode_obj_1.set_surfcae(c2_reader_Surfcae_1);
-                
+                c2_hw_decode_obj_1.setStartPositionUs(startUs);
                 c2_hw_decode_obj_1.decode(video_path + "virtual.mp4");
                 reader1Decoding = c2_reader_Surfcae_1;
                 newDecoderStarted = true;
@@ -1294,7 +1347,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     v.setSaveFrames("null", imageReaderFormat == 256
                             ? OutputImageFormat.JPEG : OutputImageFormat.NV21);
                     v.set_surfcae(s);
-                    
+                    v.setStartPositionUs(startUs);
                     v.decode(video_path + "virtual.mp4");
                     readerDecoders.put(s, v);
                     newDecoderStarted = true;
@@ -1336,6 +1389,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         XposedHelpers.findAndHookMethod(hooked_class, "onOpened", CameraDevice.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
+                MediaSyncClock.saveCurrentProgressNow();
+                videoSessionPrepared = false;
+                activeCameraDevice = (CameraDevice) param.args[0];
                 need_recreate = true;
                 create_virtual_surface();
                 if (c2_player != null) {
@@ -1384,6 +1440,24 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 if (!hookedCameraDeviceClasses.add(devCls)) {
                     return;
                 }
+                try {
+                    XposedHelpers.findAndHookMethod(devCls, "close", new XC_MethodHook() {
+                        @Override
+                        protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
+                            if (paramd.thisObject != null && paramd.thisObject == activeCameraDevice) {
+                                activeCameraDevice = null;
+                                stopAllPlayers();
+                                c2_preview_Surfcae_1 = null;
+                                c2_reader_Surfcae_1 = null;
+                                c2_reader_Surfcae = null;
+                                c2_preview_Surfcae = null;
+                                synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
+                                need_recreate = true;
+                                is_first_hook_build = true;
+                            }
+                        }
+                    });
+                } catch (Throwable ignored) {}
                 XposedHelpers.findAndHookMethod(devCls, "createCaptureSession", List.class, CameraCaptureSession.StateCallback.class, Handler.class, new XC_MethodHook() {
                     @Override
                     protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
@@ -1626,8 +1700,10 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     if (hw_decode_obj != null) {
                         hw_decode_obj.stopDecode();
                     }
+                    long startUs = prepareVideoSessionStart();
                     hw_decode_obj = new VideoToFrames();
                     hw_decode_obj.setSaveFrames("", OutputImageFormat.NV21);
+                    hw_decode_obj.setStartPositionUs(startUs);
                     hw_decode_obj.decode(video_path + "virtual.mp4");
                     LocalSoundPlayer.onVideoStarted();
                     while (data_buffer == null) {
@@ -1642,6 +1718,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     private void process_camera2Session_callback(CameraCaptureSession.StateCallback callback_calss){
         if (callback_calss == null){
+            return;
+        }
+        if (!hookedSessionCallbackClasses.add(callback_calss.getClass())) {
             return;
         }
         XposedHelpers.findAndHookMethod(callback_calss.getClass(), "onConfigureFailed", CameraCaptureSession.class, new XC_MethodHook() {

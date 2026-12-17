@@ -3,14 +3,11 @@ package com.example.vcam;
 import android.os.SystemClock;
 
 /**
- * Shared monotonic A/V synchronization clock within the hooked process.
+ * Shared monotonic A/V synchronization clock and progress memory within the hooked process.
  *
- * - When AudioInjector is actively delivering PCM to OpenSL ES / AAudio / AudioRecord,
- *   audio is the master clock (AV_SYNC_AUDIO_MASTER) so video stays lip-synced to the
- *   hardware audio capture rate and loops in exact lockstep via audioEpoch.
- * - When mic injection is OFF, VideoToFrames tracks its own monotonic position and
- *   publishes videoPtsUs so toggling mic injection ON mid-video causes audio to seek
- *   straight to the current video timestamp.
+ * - Supports both "从头播放" (restart from 0 on camera open) and "继续上次进度播放"
+ *   (resume from saved in-memory / cross-process progress on camera open).
+ * - When AudioInjector is active, audio is the master clock (AV_SYNC_AUDIO_MASTER).
  */
 public class MediaSyncClock {
 
@@ -28,19 +25,32 @@ public class MediaSyncClock {
     private static long videoUpdateNs = 0;
     private static long videoDurationUs = 0;
 
+    // Remembered playback position for resume-on-reopen
+    private static long savedPositionUs = 0L;
+    private static boolean hasInMemorySaved = false;
+
     public static void onAudioPlayed(long mediaPtsUs, int epoch) {
         long now = SystemClock.elapsedRealtimeNanos();
+        long pts = Math.max(0L, mediaPtsUs);
         synchronized (LOCK) {
             audioActive = true;
-            audioPtsUs = Math.max(0L, mediaPtsUs);
+            audioPtsUs = pts;
             audioUpdateNs = now;
             audioEpoch = epoch;
+            savedPositionUs = pts;
+            hasInMemorySaved = true;
         }
+        VcamConfig.saveProgressAsync(pts, false);
     }
 
     public static void onAudioStopped() {
+        long toSave;
         synchronized (LOCK) {
             audioActive = false;
+            toSave = savedPositionUs;
+        }
+        if (toSave > 0L) {
+            VcamConfig.saveProgressAsync(toSave, true);
         }
     }
 
@@ -79,12 +89,96 @@ public class MediaSyncClock {
 
     public static void onVideoFrame(long ptsUs, long durationUs) {
         long now = SystemClock.elapsedRealtimeNanos();
+        long pts = Math.max(0L, ptsUs);
         synchronized (LOCK) {
-            videoPtsUs = Math.max(0L, ptsUs);
+            videoPtsUs = pts;
             videoUpdateNs = now;
             if (durationUs > 0) {
                 videoDurationUs = durationUs;
             }
+            // Wrap near-EOF back to 0 so resuming never lands at the very end
+            if (videoDurationUs > 500_000L && pts >= videoDurationUs - 300_000L) {
+                savedPositionUs = 0L;
+            } else {
+                savedPositionUs = pts;
+            }
+            hasInMemorySaved = true;
+        }
+        VcamConfig.saveProgressAsync(savedPositionUs, false);
+    }
+
+    /** Force-persist current playback position (e.g. when camera or preview stops). */
+    public static void saveProgressNow(long ptsUs) {
+        long pts = Math.max(0L, ptsUs);
+        synchronized (LOCK) {
+            if (videoDurationUs > 500_000L && pts >= videoDurationUs - 300_000L) {
+                pts = 0L;
+            }
+            savedPositionUs = pts;
+            hasInMemorySaved = true;
+        }
+        VcamConfig.saveProgressAsync(pts, true);
+    }
+
+    public static void saveCurrentProgressNow() {
+        long cur = getCurrentPositionUs();
+        if (cur > 0L) {
+            saveProgressNow(cur);
+        }
+    }
+
+    /** Reset playback anchor to 0 (used when "从头播放" starts a new camera session or material changes). */
+    public static void resetToStart() {
+        long now = SystemClock.elapsedRealtimeNanos();
+        synchronized (LOCK) {
+            videoPtsUs = 0L;
+            videoUpdateNs = now;
+            if (audioActive) {
+                audioPtsUs = 0L;
+                audioUpdateNs = now;
+                audioEpoch++;
+            }
+        }
+    }
+
+    /** Clear persisted progress (e.g., when a new virtual.mp4 is synced). */
+    public static void resetSavedProgress() {
+        synchronized (LOCK) {
+            savedPositionUs = 0L;
+            hasInMemorySaved = true;
+            videoPtsUs = 0L;
+            videoUpdateNs = 0L;
+            videoDurationUs = 0L;
+        }
+        VcamConfig.saveProgressAsync(0L, true);
+    }
+
+    /**
+     * Best resume timestamp in microseconds when "继续上次进度播放" is ON:
+     * live audio master (if running) > live local sound > in-memory saved > persisted SharedPreferences.
+     */
+    public static long getResumeStartUs() {
+        long a = getAudioMasterPtsUs();
+        if (a > 0L) return a;
+        long ls = LocalSoundPlayer.getCurrentPositionUs();
+        if (ls > 0L) return ls;
+        synchronized (LOCK) {
+            if (hasInMemorySaved) {
+                return Math.max(0L, savedPositionUs);
+            }
+        }
+        return Math.max(0L, VcamConfig.getSavedProgressUs());
+    }
+
+    /** Anchor video position immediately when resuming so audio/preview align on frame 0. */
+    public static void anchorPosition(long posUs) {
+        long now = SystemClock.elapsedRealtimeNanos();
+        long pts = Math.max(0L, posUs);
+        synchronized (LOCK) {
+            videoPtsUs = pts;
+            videoUpdateNs = now;
+            savedPositionUs = pts;
+            hasInMemorySaved = true;
         }
     }
 
@@ -103,13 +197,17 @@ public class MediaSyncClock {
         }
     }
 
-    /** Best current playback position (mic audio master > local speaker player > video). */
+    /** Best current playback position (mic audio master > local speaker player > video > saved). */
     public static long getCurrentPositionUs() {
         long a = getAudioMasterPtsUs();
         if (a >= 0) return a;
         long localSound = LocalSoundPlayer.getCurrentPositionUs();
         if (localSound >= 0) return localSound;
         long v = getRecentVideoPtsUs();
-        return Math.max(0L, v);
+        if (v >= 0) return v;
+        synchronized (LOCK) {
+            if (hasInMemorySaved) return Math.max(0L, savedPositionUs);
+        }
+        return Math.max(0L, VcamConfig.getSavedProgressUs());
     }
 }

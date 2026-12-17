@@ -7,14 +7,26 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.Matrix;
+import android.graphics.SurfaceTexture;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.DocumentsContract;
+import android.view.Surface;
+import android.view.TextureView;
+import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -25,15 +37,62 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Locale;
 
 public class MainActivity extends Activity {
 
+    private Switch resume_progress_switch;
     private Switch sensor_land_switch;
     private Switch disable_switch;
     private Switch play_sound_switch;
     private Switch mic_audio_switch;
     private TextView video_status;
     private ImageView video_thumb;
+
+    // In-app video preview player UI & state
+    private FrameLayout preview_container;
+    private TextureView preview_texture_view;
+    private TextView preview_play_overlay;
+    private View preview_controls;
+    private Button preview_play_btn;
+    private SeekBar preview_seekbar;
+    private TextView preview_time;
+    private Button preview_mute_btn;
+
+    private SurfaceTexture previewSurfaceTexture;
+    private Surface previewSurface;
+    private MediaPlayer previewPlayer;
+    private boolean previewPrepared = false;
+    private boolean previewMuted = false;
+    private boolean pendingStartPreview = false;
+    private int pendingSeekMs = 0;
+    private boolean userSeeking = false;
+    private int previewVideoW = 0;
+    private int previewVideoH = 0;
+    private String previewLoadedPath = null;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Runnable previewProgressTicker = new Runnable() {
+        @Override
+        public void run() {
+            if (previewPlayer != null && previewPrepared && !userSeeking) {
+                try {
+                    int pos = previewPlayer.getCurrentPosition();
+                    int dur = previewPlayer.getDuration();
+                    if (dur > 0) {
+                        preview_seekbar.setMax(dur);
+                        preview_seekbar.setProgress(Math.min(pos, dur));
+                        preview_time.setText(formatMs(pos) + "/" + formatMs(dur));
+                    }
+                    if (previewPlayer.isPlaying()) {
+                        uiHandler.postDelayed(this, 200);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    };
+
     private static final int REQ_IMPORT_VIDEO = 1001;
     private static final int REQ_GRANT_TENCENT_DIR = 1002;
 
@@ -44,6 +103,10 @@ public class MainActivity extends Activity {
     private void setPrefFlag(String key, boolean value) {
         prefs().edit().putBoolean(key, value).commit();
         notifyConfigChanged();
+    }
+
+    private void resetSavedPlaybackProgress() {
+        prefs().edit().putLong(OutProvider.KEY_SAVED_POS_US, 0L).commit();
     }
 
     private void notifyConfigChanged() {
@@ -84,7 +147,6 @@ public class MainActivity extends Activity {
             sp.edit().remove("no_toast").commit();
         }
 
-        // Remove any legacy .jpg flag files so DCIM/Gallery stays completely clean
         String[] legacyFlags = {
                 "sensor_land.jpg", "disable.jpg", "no-silent.jpg", "no_toast.jpg",
                 "mic-audio.jpg", "private_dir.jpg", "force_show.jpg",
@@ -125,18 +187,53 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        pausePreviewPlayback();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        releasePreviewPlayer();
+        if (previewSurface != null) {
+            try { previewSurface.release(); } catch (Throwable ignored) {}
+            previewSurface = null;
+        }
+    }
+
+    @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
         migrateAndCleanLegacyFlags();
 
+        resume_progress_switch = findViewById(R.id.resume_progress_switch);
         sensor_land_switch = findViewById(R.id.sensor_land_switch);
         disable_switch = findViewById(R.id.switch2);
         play_sound_switch = findViewById(R.id.switch3);
         mic_audio_switch = findViewById(R.id.switch6);
         video_status = findViewById(R.id.video_status);
         video_thumb = findViewById(R.id.video_thumb);
+
+        preview_container = findViewById(R.id.preview_container);
+        preview_texture_view = findViewById(R.id.video_preview_texture);
+        preview_play_overlay = findViewById(R.id.preview_play_overlay);
+        preview_controls = findViewById(R.id.preview_controls);
+        preview_play_btn = findViewById(R.id.preview_play_btn);
+        preview_seekbar = findViewById(R.id.preview_seekbar);
+        preview_time = findViewById(R.id.preview_time);
+        preview_mute_btn = findViewById(R.id.preview_mute_btn);
+
+        setupPreviewPlayerUi();
+
+        resume_progress_switch.setOnCheckedChangeListener((btn, b) -> {
+            if (!btn.isPressed()) return;
+            setPrefFlag(OutProvider.KEY_RESUME_PROGRESS, b);
+            Toast.makeText(this, b ? "开启视频时将从上次进度继续播放" : "开启视频时将每次从头播放",
+                    Toast.LENGTH_SHORT).show();
+        });
 
         sensor_land_switch.setOnCheckedChangeListener((btn, b) -> {
             if (!btn.isPressed()) return;
@@ -147,6 +244,7 @@ public class MainActivity extends Activity {
 
         Button clear_button = findViewById(R.id.clear_button);
         clear_button.setOnClickListener(v -> {
+            releasePreviewPlayer();
             File dir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/");
             int n = 0;
             for (String name : new String[]{"virtual.mp4", "virtual_adapted.mp4", "virtual_original.mp4"}) {
@@ -155,6 +253,7 @@ public class MainActivity extends Activity {
             }
             File internal = new File(getFilesDir(), "out/virtual.mp4");
             if (internal.exists() && internal.delete()) n++;
+            resetSavedPlaybackProgress();
             getSharedPreferences("vcam", MODE_PRIVATE).edit()
                     .putString("last_import_result", "已清除素材 " + n + " 个文件").apply();
             notifyConfigChanged();
@@ -164,6 +263,7 @@ public class MainActivity extends Activity {
 
         Button import_button = findViewById(R.id.import_button);
         import_button.setOnClickListener(v -> {
+            pausePreviewPlayback();
             Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             intent.setType("video/*");
@@ -205,6 +305,281 @@ public class MainActivity extends Activity {
         update_video_status();
     }
 
+    // ---- In-App Video Preview Player ----
+
+    private void setupPreviewPlayerUi() {
+        preview_texture_view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
+            @Override
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
+                previewSurfaceTexture = surface;
+                if (previewSurface != null) {
+                    try { previewSurface.release(); } catch (Throwable ignored) {}
+                }
+                previewSurface = new Surface(surface);
+                if (previewPlayer != null) {
+                    try { previewPlayer.setSurface(previewSurface); } catch (Throwable ignored) {}
+                }
+                updatePreviewTransform();
+                if (pendingStartPreview) {
+                    pendingStartPreview = false;
+                    startOrResumePreview();
+                }
+            }
+
+            @Override
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {
+                updatePreviewTransform();
+            }
+
+            @Override
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
+                pausePreviewPlayback();
+                if (previewPlayer != null) {
+                    try { previewPlayer.setSurface(null); } catch (Throwable ignored) {}
+                }
+                if (previewSurface != null) {
+                    try { previewSurface.release(); } catch (Throwable ignored) {}
+                    previewSurface = null;
+                }
+                previewSurfaceTexture = null;
+                return true;
+            }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {
+            }
+        });
+
+        View.OnClickListener toggleListener = v -> {
+            if (resolveCurrentVideoFile() == null) return;
+            if (previewPlayer != null && previewPrepared) {
+                try {
+                    if (previewPlayer.isPlaying()) {
+                        pausePreviewPlayback();
+                    } else {
+                        startOrResumePreview();
+                    }
+                    return;
+                } catch (Throwable ignored) {
+                }
+            }
+            startOrResumePreview();
+        };
+        preview_container.setOnClickListener(toggleListener);
+        preview_play_btn.setOnClickListener(toggleListener);
+
+        preview_mute_btn.setOnClickListener(v -> {
+            previewMuted = !previewMuted;
+            preview_mute_btn.setText(previewMuted ? "静音" : "有声");
+            if (previewPlayer != null) {
+                try {
+                    float vol = previewMuted ? 0f : 1f;
+                    previewPlayer.setVolume(vol, vol);
+                } catch (Throwable ignored) {
+                }
+            }
+        });
+
+        preview_seekbar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) {
+                    int max = seekBar.getMax();
+                    preview_time.setText(formatMs(progress) + "/" + formatMs(max));
+                }
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar seekBar) {
+                userSeeking = true;
+            }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar seekBar) {
+                userSeeking = false;
+                int targetMs = seekBar.getProgress();
+                if (previewPlayer != null && previewPrepared) {
+                    try {
+                        previewPlayer.seekTo(targetMs);
+                        if (!previewPlayer.isPlaying()) {
+                            startOrResumePreview();
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                } else if (resolveCurrentVideoFile() != null) {
+                    pendingSeekMs = targetMs;
+                    startOrResumePreview();
+                }
+            }
+        });
+    }
+
+    private void startOrResumePreview() {
+        File f = resolveCurrentVideoFile();
+        if (f == null || !f.exists()) return;
+
+        if (previewSurface == null || !previewSurface.isValid()) {
+            pendingStartPreview = true;
+            return;
+        }
+
+        String path = f.getAbsolutePath();
+        if (previewPlayer != null && previewPrepared && path.equals(previewLoadedPath)) {
+            try {
+                float vol = previewMuted ? 0f : 1f;
+                previewPlayer.setVolume(vol, vol);
+                previewPlayer.setSurface(previewSurface);
+                if (pendingSeekMs > 0) {
+                    previewPlayer.seekTo(pendingSeekMs);
+                    pendingSeekMs = 0;
+                }
+                previewPlayer.start();
+                updatePreviewTransform();
+                video_thumb.setVisibility(View.GONE);
+                preview_play_overlay.setVisibility(View.GONE);
+                preview_play_btn.setText("暂停");
+                uiHandler.removeCallbacks(previewProgressTicker);
+                uiHandler.post(previewProgressTicker);
+                return;
+            } catch (Throwable ignored) {
+                releasePreviewPlayer();
+            }
+        }
+
+        releasePreviewPlayer();
+        MediaPlayer mp = new MediaPlayer();
+        try {
+            mp.setAudioAttributes(new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build());
+            mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            mp.setSurface(previewSurface);
+            mp.setLooping(true);
+            float vol = previewMuted ? 0f : 1f;
+            mp.setVolume(vol, vol);
+            mp.setDataSource(path);
+
+            mp.setOnVideoSizeChangedListener((m, width, height) -> {
+                if (width > 0 && height > 0) {
+                    previewVideoW = width;
+                    previewVideoH = height;
+                    updatePreviewTransform();
+                }
+            });
+
+            mp.setOnPreparedListener(readyMp -> {
+                if (previewPlayer != readyMp) return;
+                previewPrepared = true;
+                int dur = readyMp.getDuration();
+                if (dur > 0) {
+                    preview_seekbar.setMax(dur);
+                    preview_time.setText(formatMs(pendingSeekMs) + "/" + formatMs(dur));
+                }
+                if (pendingSeekMs > 0 && (dur <= 0 || pendingSeekMs < dur)) {
+                    readyMp.seekTo(pendingSeekMs);
+                }
+                pendingSeekMs = 0;
+                updatePreviewTransform();
+                readyMp.start();
+                video_thumb.setVisibility(View.GONE);
+                preview_play_overlay.setVisibility(View.GONE);
+                preview_play_btn.setText("暂停");
+                uiHandler.removeCallbacks(previewProgressTicker);
+                uiHandler.post(previewProgressTicker);
+            });
+
+            mp.setOnErrorListener((errMp, what, extra) -> {
+                if (previewPlayer == errMp) {
+                    releasePreviewPlayer();
+                    Toast.makeText(MainActivity.this, "预览播放失败（编码不支持）", Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            });
+
+            previewPlayer = mp;
+            previewLoadedPath = path;
+            previewPrepared = false;
+            mp.prepareAsync();
+        } catch (Throwable t) {
+            try { mp.release(); } catch (Throwable ignored) {}
+            releasePreviewPlayer();
+            Toast.makeText(this, "无法预览视频：" + t.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void pausePreviewPlayback() {
+        uiHandler.removeCallbacks(previewProgressTicker);
+        pendingStartPreview = false;
+        if (previewPlayer != null && previewPrepared) {
+            try {
+                if (previewPlayer.isPlaying()) {
+                    previewPlayer.pause();
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (preview_play_btn != null) preview_play_btn.setText("播放");
+        if (preview_play_overlay != null && resolveCurrentVideoFile() != null) {
+            preview_play_overlay.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void releasePreviewPlayer() {
+        uiHandler.removeCallbacks(previewProgressTicker);
+        pendingStartPreview = false;
+        pendingSeekMs = 0;
+        previewPrepared = false;
+        previewLoadedPath = null;
+        if (previewPlayer != null) {
+            try { previewPlayer.stop(); } catch (Throwable ignored) {}
+            try { previewPlayer.release(); } catch (Throwable ignored) {}
+            previewPlayer = null;
+        }
+        if (video_thumb != null) video_thumb.setVisibility(View.VISIBLE);
+        if (preview_play_btn != null) preview_play_btn.setText("播放");
+        if (preview_seekbar != null) preview_seekbar.setProgress(0);
+    }
+
+    private void updatePreviewTransform() {
+        if (preview_texture_view == null || previewVideoW <= 0 || previewVideoH <= 0) return;
+        int viewW = preview_texture_view.getWidth();
+        int viewH = preview_texture_view.getHeight();
+        if (viewW <= 0 || viewH <= 0) return;
+
+        float viewRatio = (float) viewW / (float) viewH;
+        float videoRatio = (float) previewVideoW / (float) previewVideoH;
+        float scaleX = 1f;
+        float scaleY = 1f;
+        if (videoRatio > viewRatio) {
+            scaleY = viewRatio / videoRatio;
+        } else {
+            scaleX = videoRatio / viewRatio;
+        }
+        Matrix m = new Matrix();
+        m.setScale(scaleX, scaleY, viewW / 2f, viewH / 2f);
+        preview_texture_view.setTransform(m);
+    }
+
+    private static String formatMs(int ms) {
+        if (ms < 0) ms = 0;
+        int totalSec = ms / 1000;
+        int min = totalSec / 60;
+        int sec = totalSec % 60;
+        return String.format(Locale.US, "%02d:%02d", min, sec);
+    }
+
+    private File resolveCurrentVideoFile() {
+        File f = new File(getFilesDir(), "out/virtual.mp4");
+        if (f.exists() && f.length() > 0) return f;
+        f = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/virtual.mp4");
+        if (f.exists() && f.length() > 0) return f;
+        f = new File(Environment.getExternalStorageDirectory().getAbsolutePath()
+                + "/Android/data/com.tencent.wemeet.app/files/Camera1/virtual.mp4");
+        if (f.exists() && f.length() > 0) return f;
+        return null;
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
@@ -234,6 +609,7 @@ public class MainActivity extends Activity {
         if (requestCode != REQ_IMPORT_VIDEO || resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
+        releasePreviewPlayer();
         Uri uri = data.getData();
         video_status.setText("正在导入视频...");
         new Thread(() -> {
@@ -253,6 +629,7 @@ public class MainActivity extends Activity {
                 }
                 if (dest.exists()) dest.delete();
                 if (!tmp.renameTo(dest)) throw new IOException("rename failed");
+                resetSavedPlaybackProgress();
                 StringBuilder sb = new StringBuilder();
                 sb.append("\nOK ").append(dest.getAbsolutePath())
                   .append(" ").append(dest.length()).append("B");
@@ -358,33 +735,45 @@ public class MainActivity extends Activity {
 
     private void update_video_status() {
         if (video_status == null) return;
-        File f = new File(getFilesDir(), "out/virtual.mp4");
-        if (!f.exists()) {
-            f = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/virtual.mp4");
-        }
-        File f2 = new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                + "/Android/data/com.tencent.wemeet.app/files/Camera1/virtual.mp4");
-        if (!f.exists() && f2.exists()) f = f2;
-        if (!f.exists()) {
+        File f = resolveCurrentVideoFile();
+        if (f == null) {
+            releasePreviewPlayer();
+            if (preview_controls != null) preview_controls.setVisibility(View.GONE);
+            if (preview_play_overlay != null) preview_play_overlay.setVisibility(View.GONE);
             String last0 = getSharedPreferences("vcam", MODE_PRIVATE).getString("last_import_result", "");
             video_status.setText((last0.isEmpty() ? "" : "上次导入结果：\n" + last0 + "\n\n")
                     + "当前视频：无（点导入视频选择素材）");
             if (video_thumb != null) video_thumb.setImageDrawable(null);
             return;
         }
+
+        if (preview_controls != null) preview_controls.setVisibility(View.VISIBLE);
+        boolean isPlayingNow = false;
+        try {
+            isPlayingNow = (previewPlayer != null && previewPrepared && previewPlayer.isPlaying());
+        } catch (Throwable ignored) {}
+        if (preview_play_overlay != null) {
+            preview_play_overlay.setVisibility(isPlayingNow ? View.GONE : View.VISIBLE);
+        }
+
         final File videoFile = f;
         new Thread(() -> {
             String meta = "";
             Bitmap thumb = null;
+            int durMs = 0;
             MediaMetadataRetriever mmr = new MediaMetadataRetriever();
             try {
                 mmr.setDataSource(videoFile.getAbsolutePath());
                 String w = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
                 String h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                 String dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
-                long sec = dur == null ? 0 : Long.parseLong(dur) / 1000;
+                durMs = dur == null ? 0 : (int) Long.parseLong(dur);
+                long sec = durMs / 1000L;
                 meta = w + "x" + h + "，" + sec + "秒，";
                 Bitmap bmp = mmr.getFrameAtTime(1000000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                if (bmp == null) {
+                    bmp = mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                }
                 if (bmp != null && bmp.getWidth() > 640) {
                     thumb = Bitmap.createScaledBitmap(bmp, 640,
                             Math.max(1, bmp.getHeight() * 640 / bmp.getWidth()), true);
@@ -397,9 +786,14 @@ public class MainActivity extends Activity {
             }
             final String metaFinal = meta;
             final Bitmap thumbFinal = thumb;
+            final int durFinal = durMs;
             runOnUiThread(() -> {
                 if (video_thumb != null && thumbFinal != null) {
                     video_thumb.setImageBitmap(thumbFinal);
+                }
+                if (durFinal > 0 && preview_seekbar != null && (previewPlayer == null || !previewPrepared)) {
+                    preview_seekbar.setMax(durFinal);
+                    preview_time.setText("00:00/" + formatMs(durFinal));
                 }
                 if (!metaFinal.isEmpty() && video_status != null) {
                     String cur = video_status.getText().toString();
@@ -428,6 +822,7 @@ public class MainActivity extends Activity {
 
     private void sync_statue_with_prefs() {
         SharedPreferences sp = prefs();
+        if (resume_progress_switch != null) resume_progress_switch.setChecked(sp.getBoolean(OutProvider.KEY_RESUME_PROGRESS, false));
         if (sensor_land_switch != null) sensor_land_switch.setChecked(sp.getBoolean(OutProvider.KEY_SENSOR_LAND, false));
         if (disable_switch != null) disable_switch.setChecked(sp.getBoolean(OutProvider.KEY_DISABLED, false));
         if (play_sound_switch != null) play_sound_switch.setChecked(sp.getBoolean(OutProvider.KEY_PLAY_SOUND, false));
