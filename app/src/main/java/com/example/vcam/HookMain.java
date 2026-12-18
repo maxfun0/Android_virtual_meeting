@@ -1185,8 +1185,10 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
                     android.view.View bestLocal = null;
                     long bestLocalArea = 0;
-                    android.view.View bestFallback = null;
-                    long bestFallbackArea = 0;
+                    android.view.View onlyUnknown = null;
+                    long onlyUnknownArea = 0;
+                    int unknownCount = 0;
+                    int excludedCount = 0;
                     StringBuilder diag = new StringBuilder();
                     android.graphics.Rect vis = new android.graphics.Rect();
                     int rootArea = Math.max(1, root.getWidth() * root.getHeight());
@@ -1205,6 +1207,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         String tag;
                         if (excludeReason != null) {
                             tag = "EXCL(" + excludeReason + ")";
+                            excludedCount++;
                         } else if (localReason != null) {
                             tag = "LOCAL(" + localReason + ")";
                             if (area > bestLocalArea) {
@@ -1213,9 +1216,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             }
                         } else {
                             tag = "UNK";
-                            if (area > bestFallbackArea) {
-                                bestFallbackArea = area;
-                                bestFallback = v;
+                            unknownCount++;
+                            if (unknownCount == 1) {
+                                onlyUnknown = v;
+                                onlyUnknownArea = area;
+                            } else {
+                                onlyUnknown = null;
                             }
                         }
 
@@ -1231,15 +1237,37 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         }
                     }
 
-                    android.view.View best = (bestLocal != null) ? bestLocal : bestFallback;
+                    // Strict selection to avoid rotating peer video or shared screen:
+                    // 1) Prefer an explicit LOCAL preview match.
+                    // 2) Only fall back to an unlabeled (UNK) view when it is the SOLE visible
+                    //    video surface AND no EXCL share/remote view exists on screen.
+                    android.view.View best = null;
+                    long bestArea = 0;
+                    String pickMode;
+                    if (bestLocal != null) {
+                        best = bestLocal;
+                        bestArea = bestLocalArea;
+                        pickMode = "LOCAL";
+                    } else if (excludedCount == 0 && unknownCount == 1 && onlyUnknown != null) {
+                        best = onlyUnknown;
+                        bestArea = onlyUnknownArea;
+                        pickMode = "SOLE_UNK";
+                    } else if (excludedCount > 0) {
+                        pickMode = "SKIP_EXCL";
+                    } else if (unknownCount > 1) {
+                        pickMode = "SKIP_MULTI";
+                    } else {
+                        pickMode = "SKIP_NONE";
+                    }
+
                     String sig = diag.toString();
-                    if (!sig.isEmpty() && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 20) {
+                    if (!sig.isEmpty() && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 30) {
                         lastPreviewDiagSig = sig;
                         previewDiagCount++;
                         try {
                             XposedBridge.log("[VCAM][preview] orient=" + deviceOrientation
                                     + " picked=" + (best != null ? safeResName(best) + "/" + best.getClass().getSimpleName() : "none")
-                                    + " mode=" + (bestLocal != null ? "LOCAL" : (bestFallback != null ? "FALLBACK" : "SKIP"))
+                                    + " mode=" + pickMode
                                     + " views=" + sig);
                         } catch (Throwable ignored) {}
                     }
@@ -1248,7 +1276,8 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     if (best == null) return;
                     float wantRotation = deviceOrientation == 0 ? -90f
                             : deviceOrientation == 2 ? 180f : 0f;
-                    float wantScale = deviceOrientation == 0 ? 1.7f : 1f;
+                    // Avoid over-scaling small PiP containers beyond their box
+                    float wantScale = (deviceOrientation == 0 && bestArea >= (rootArea * 40L) / 100L) ? 1.7f : 1f;
                     if (best.getRotation() != wantRotation
                             || best.getScaleX() != wantScale
                             || best.getScaleY() != wantScale
@@ -1418,7 +1447,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
         // Also scan limited siblings/descendants inside this ViewPager page for share indicators
         if (pageRoot instanceof android.view.ViewGroup && pageRoot != view) {
-            int[] budget = new int[]{40};
+            int[] budget = new int[]{80};
             String sub = scanSubtreeForShareHints(pageRoot, budget);
             if (sub != null) return sub;
         }
@@ -1436,6 +1465,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     String[] strictCn = {"屏幕共享", "共享屏幕", "正在观看", "共享中", "停止共享", "文档共享", "批注", "白板", "激光笔", "发起共享"};
                     for (String k : strictCn) {
                         if (s.contains(k)) return "txt:" + k;
+                    }
+                    String sLow = s.toLowerCase(java.util.Locale.US);
+                    String[] strictEn = {"screen share", "screen sharing", "stop sharing", "shared screen", "watching"};
+                    for (String k : strictEn) {
+                        if (sLow.contains(k)) return "txt:" + k;
                     }
                 }
             }

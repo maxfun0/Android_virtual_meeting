@@ -1,6 +1,6 @@
-# android_virtual_cam（4.53）
+# android_virtual_cam（4.54）
 
-基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.53（versionCode 81）**。  
+基于 Xposed / LSPosed 的虚拟摄像头与虚拟麦克风模块，当前版本 **4.54（versionCode 82）**。  
 包名 `com.example.vcam`，compileSdk 31，targetSdk 35，minSdk 21，AGP 7.1.0，Gradle 7.2，JDK 11，NDK/CMake + ShadowHook (`arm64-v8a`)。
 
 ## 主要功能
@@ -12,12 +12,12 @@
    - 提供 **「继续上次进度播放」** 开关：关闭（默认）时每次手动重开摄像头从 `00:00` 播放；开启时自动从上次保存的进度续播（导入新视频、清除素材或播完后自动归零）。
 3. **单次播放不循环 + 可拖动悬浮窗（含一键临时关闭）**
    - 视频与音频播到片尾自动停留在最后一帧（不循环播放）。
-   - 目标应用开启视频时自动显示免悬浮窗权限的可拖动悬浮胶囊（`PlaybackOverlay`，无状态栏通知），实时显示 **剩余时长 / 总时长** 与播完状态，并提供 **「临时关闭 / 恢复」** 一键按钮，会议中无需切回 VCAM 即可即时停用或恢复模块。
+   - 目标应用开启视频时自动显示免悬浮窗权限的可拖动悬浮胶囊（`PlaybackOverlay`，无状态栏通知），实时显示 **剩余时长 / 总时长** 与播完状态；**关闭视频后悬浮窗保持显示**（切换为 `⏸ 已关视频 / 剩 xx:xx` 状态并显示 `×` 供按需手动关闭），并提供 **「临时关闭 / 恢复」** 与 **`↻开 / ↻关`** 一键按钮。
 4. **防熄屏与后台/意外锁屏抗中断保护**
    - 开启视频时自动保持屏幕常亮（`FLAG_KEEP_SCREEN_ON` + 拦截目标应用清除常亮标志）并持有 `PARTIAL_WAKE_LOCK` 防止 CPU 休眠。
    - 拦截并屏蔽 Android `cameraserver` 在切后台或锁屏时触发的 `CameraDevice.StateCallback.onDisconnected` / `onError`，并在 `ImageReader` 仍有效时保持虚拟帧与音频连续推流；若目标应用因切后台或意外锁屏主动关闭采集并随后重开，系统自动识别并从中断处无缝续播（不重置回 `00:00`）。
 5. **虚拟摄像头替换与本地外放（Camera1 / Camera2）**
-   - 拆分 **「传感器伪装横屏」** 与 **「本地预览反旋转补偿」**（默认关闭）两个独立开关，且均仅在摄像头实际开启时生效：采用 camelCase 分词与 `ViewPager` 页面边界子视图扫描过滤共享屏幕/白板/PPT，优先匹配本地预览视图，并在悬浮窗提供 **`↻开 / ↻关`** 一键即时切换按钮（`[VCAM][preview]` 诊断日志同步输出至 LSPosed）。
+   - 拆分 **「传感器伪装横屏」** 与 **「本地预览反旋转补偿」**（默认关闭）两个独立开关，且均仅在摄像头实际开启时生效：采用 camelCase 分词与 `ViewPager` 页面边界子视图扫描过滤共享屏幕/白板/PPT，优先匹配本地预览视图，且无明确本地标记时仅在屏幕存在唯一可见视频视图且无共享/远端标记的情况下才执行反旋转（防止误转对方视频或共享画面），并在悬浮窗提供 **`↻开 / ↻关`** 一键即时切换按钮（`[VCAM][preview]` 诊断日志同步输出至 LSPosed）。
    - **本地音频外放与麦克风实时监听（随视频启停暂停）**：关闭摄像头（`CameraDevice.close` / `ImageReader.close` / `removeTarget` / Camera1 `stopPreview` & `release`）时立即暂停视频音频解码、麦克风注入（自动切回真实麦克风）与本地监听 `AudioTrack`（立即 `pause`/`flush` 静音并保存进度），重开摄像头时按续播/重播设置恢复。支持与「把视频声音替换进麦克风」**同时开启**。仅开本地外放时通过 `LocalSoundPlayer` 播放；与麦克风注入同时开启时，由 `AudioInjector` 内置的非阻塞 `AudioTrack` 直接镜像播放正在注入麦克风的精确 PCM 音频（无耳机/蓝牙时自动采用 `USAGE_MEDIA` 48kHz 立体声外放路由（避开听筒与 VoIP 冲突），连接耳机/蓝牙时切换至 `USAGE_VOICE_COMMUNICATION`，并支持异常自动回退与 `[VCAM][monitor]` 诊断日志），实现零漂移、无回声的本地监听。
 6. **虚拟麦克风音频注入（Native + Java 四路覆盖）**
    - 集成 ShadowHook Native Hook，覆盖 **OpenSL ES (`libOpenSLES.so`)**、**AAudio (`libaaudio.so`)**、**Native AudioRecord (`libaudioclient.so`)** 与 **Java `AudioRecord.read`** 全部重载，内置 24 抽头 64 相位 Blackman-Sinc 连续多相抗混叠重采样器、平滑包络 AGC + 软拐点限幅与 5ms 淡入，支持会议中实时热切换虚拟音源与真实麦克风。

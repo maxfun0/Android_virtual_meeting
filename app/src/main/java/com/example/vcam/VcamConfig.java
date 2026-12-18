@@ -243,7 +243,7 @@ public class VcamConfig {
                 if (initialized) {
                     if (prevDisabled != dis) {
                         if (dis) {
-                            HookMain.onModuleTemporarilyDisabled(PlaybackOverlay.isPinnedDisabled());
+                            HookMain.onModuleTemporarilyDisabled(PlaybackOverlay.shouldStayVisible());
                         } else {
                             PlaybackOverlay.onExternalReenabled();
                         }

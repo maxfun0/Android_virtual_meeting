@@ -35,19 +35,17 @@ import de.robv.android.xposed.XposedHelpers;
  * Resilient, draggable, zero-permission in-app floating HUD attached to the foreground
  * Activity's DecorView.
  *
- * Anti-disappearance protections:
- * - Tracks the live resumed Activity stack (onResume/onPause/onDestroy/onWindowFocusChanged)
- *   and cross-checks ActivityThread.mActivities so Activity switches never strand the pill.
- * - Stores user-dragged position as normalized screen ratios and re-clamps inside parent
- *   bounds on orientation/size changes and every tick so the pill never goes off-screen.
- * - Uses 48dp elevation/translationZ and automatic Z-order recovery above meeting chrome.
- * - Debounces stop events (800ms) and self-heals whenever virtual video or mic injection is active.
+ * Behavior:
+ * - Appears when virtual video / mic injection starts.
+ * - Stays visible when the user closes video in the meeting (switches to paused/standby
+ *   status with remaining/total duration and a manual "×" dismiss button).
+ * - Hides only when the user explicitly taps "×" (reappears automatically next time video starts).
+ * - Tracks the live resumed Activity stack and keeps normalized drag coordinates within bounds.
  */
 public class PlaybackOverlay {
 
     private static final String OVERLAY_TAG = "vcam_playback_hud_pill";
     private static final long TICK_MS = 500L;
-    private static final long STOP_GRACE_MS = 800L;
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final AtomicBoolean hooksInstalled = new AtomicBoolean(false);
@@ -56,7 +54,10 @@ public class PlaybackOverlay {
     private static final List<WeakReference<Activity>> resumedStack = new ArrayList<>();
 
     private static volatile boolean active = false;
+    private static volatile boolean keepVisible = false;
+    private static volatile boolean userDismissed = false;
     private static volatile boolean pinnedDisabled = false;
+
     private static volatile WeakReference<Activity> currentActivityRef = null;
     private static volatile WeakReference<LinearLayout> hudRootRef = null;
     private static volatile WeakReference<TextView> statusViewRef = null;
@@ -64,6 +65,11 @@ public class PlaybackOverlay {
     private static volatile WeakReference<TextView> toggleBtnRef = null;
     private static volatile WeakReference<TextView> closeBtnRef = null;
     private static volatile WeakReference<View> watchedDecorRef = null;
+
+    // Cache last rendered text/style signature to avoid unnecessary layout churn
+    private static String lastRenderedText = "";
+    private static int lastRenderedMode = -1; // 0=disabled, 1=completed, 2=live, 3=paused
+    private static int lastRotateBtnState = -1; // -1=gone, 0=off, 1=on
 
     // Normalized position in [0, 1] relative to draggable area; <0 means default top-left
     private static volatile float savedFracX = -1f;
@@ -77,44 +83,18 @@ public class PlaybackOverlay {
                 }
             };
 
-    private static final Runnable pendingStopHide = new Runnable() {
-        @Override
-        public void run() {
-            if (pinnedDisabled) {
-                updateUiOnMainThread();
-                return;
-            }
-            if (isAnyInjectionActive()) {
-                active = true;
-                MAIN.removeCallbacks(ticker);
-                updateUiOnMainThread();
-                MAIN.postDelayed(ticker, TICK_MS);
-                return;
-            }
-            active = false;
-            MAIN.removeCallbacks(ticker);
-            hideOnMainThread();
-        }
-    };
-
     private static final Runnable ticker = new Runnable() {
         @Override
         public void run() {
-            if (!active && !pinnedDisabled) {
-                if (isAnyInjectionActive()) {
-                    active = true;
-                } else {
-                    hideOnMainThread();
-                    return;
-                }
-            }
-            if (!pinnedDisabled && VcamConfig.isDisabled()) {
-                active = false;
+            if (!shouldStayVisible()) {
                 hideOnMainThread();
                 return;
             }
+            if (!active && !pinnedDisabled && isAnyInjectionActive()) {
+                active = true;
+            }
             updateUiOnMainThread();
-            if (active || pinnedDisabled) {
+            if (shouldStayVisible()) {
                 MAIN.postDelayed(this, TICK_MS);
             }
         }
@@ -123,6 +103,10 @@ public class PlaybackOverlay {
     private static boolean isAnyInjectionActive() {
         return !VcamConfig.isDisabled()
                 && (HookMain.hasActiveVirtualVideo() || AudioInjector.isRunning());
+    }
+
+    public static boolean shouldStayVisible() {
+        return !userDismissed && (keepVisible || active || pinnedDisabled);
     }
 
     public static void installHooks(ClassLoader cl) {
@@ -178,7 +162,7 @@ public class PlaybackOverlay {
                     Configuration.class, new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
-                    if (active || pinnedDisabled) {
+                    if (shouldStayVisible()) {
                         MAIN.postDelayed(PlaybackOverlay::reclampCurrentPill, 120L);
                     }
                 }
@@ -221,16 +205,15 @@ public class PlaybackOverlay {
         if (activity == null) return;
         pushToResumedStack(activity);
         currentActivityRef = new WeakReference<>(activity);
-        // Self-heal: if video or mic injection is running, ensure HUD reattaches to this Activity
-        if (!active && !pinnedDisabled && isAnyInjectionActive()) {
+        if (!userDismissed && !active && !pinnedDisabled && isAnyInjectionActive()) {
             active = true;
+            keepVisible = true;
         }
-        if (active || pinnedDisabled) {
-            MAIN.removeCallbacks(pendingStopHide);
+        if (shouldStayVisible()) {
             MAIN.post(() -> {
                 updateUiOnMainThread();
                 MAIN.removeCallbacks(ticker);
-                if (active || pinnedDisabled) {
+                if (shouldStayVisible()) {
                     MAIN.postDelayed(ticker, TICK_MS);
                 }
             });
@@ -246,56 +229,63 @@ public class PlaybackOverlay {
 
     public static void onVideoStarted() {
         if (VcamConfig.isDisabled()) return;
+        userDismissed = false;
         pinnedDisabled = false;
         active = true;
-        MAIN.removeCallbacks(pendingStopHide);
+        keepVisible = true;
         MAIN.removeCallbacks(ticker);
         MAIN.post(() -> {
             updateUiOnMainThread();
-            if (active || pinnedDisabled) {
+            if (shouldStayVisible()) {
                 MAIN.postDelayed(ticker, TICK_MS);
             }
         });
     }
 
     public static void onPlaybackCompleted() {
-        if (!active) return;
+        if (!shouldStayVisible()) return;
         MAIN.post(PlaybackOverlay::updateUiOnMainThread);
     }
 
     public static void onExternalReenabled() {
-        if (pinnedDisabled) {
-            pinnedDisabled = false;
-            if (isAnyInjectionActive()) {
-                active = true;
-            }
-            MAIN.post(PlaybackOverlay::updateUiOnMainThread);
+        pinnedDisabled = false;
+        if (!userDismissed && keepVisible) {
+            active = isAnyInjectionActive();
+            MAIN.removeCallbacks(ticker);
+            MAIN.post(() -> {
+                updateUiOnMainThread();
+                if (shouldStayVisible()) {
+                    MAIN.postDelayed(ticker, TICK_MS);
+                }
+            });
         }
     }
 
     public static void onVideoStopped() {
-        if (pinnedDisabled) {
-            active = false;
-            MAIN.post(PlaybackOverlay::updateUiOnMainThread);
-            return;
-        }
-        // If disabled externally (not pinned), hide immediately
-        if (VcamConfig.isDisabled()) {
-            active = false;
-            MAIN.removeCallbacks(pendingStopHide);
+        active = false;
+        // Keep the floating pill visible in paused/standby mode when video is closed,
+        // unless the user explicitly dismissed it via "×".
+        if (userDismissed) {
             MAIN.removeCallbacks(ticker);
             MAIN.post(PlaybackOverlay::hideOnMainThread);
             return;
         }
-        // Grace period absorbs brief camera switch / resolution reconfigure / Surface handoff
-        MAIN.removeCallbacks(pendingStopHide);
-        MAIN.postDelayed(pendingStopHide, STOP_GRACE_MS);
+        if (keepVisible || pinnedDisabled) {
+            MAIN.removeCallbacks(ticker);
+            MAIN.post(() -> {
+                updateUiOnMainThread();
+                if (shouldStayVisible()) {
+                    MAIN.postDelayed(ticker, TICK_MS);
+                }
+            });
+        }
     }
 
     public static void dismissCompletely() {
+        userDismissed = true;
+        keepVisible = false;
         active = false;
         pinnedDisabled = false;
-        MAIN.removeCallbacks(pendingStopHide);
         MAIN.removeCallbacks(ticker);
         MAIN.post(PlaybackOverlay::hideOnMainThread);
     }
@@ -308,36 +298,30 @@ public class PlaybackOverlay {
 
     private static void onToggleDisableClicked() {
         boolean nowDisabled = !VcamConfig.isDisabled();
-        MAIN.removeCallbacks(pendingStopHide);
+        userDismissed = false;
+        keepVisible = true;
         if (nowDisabled) {
             pinnedDisabled = true;
             active = false;
             VcamConfig.setDisabledFromOverlay(true);
-            MAIN.removeCallbacks(ticker);
-            updateUiOnMainThread();
-            MAIN.postDelayed(ticker, TICK_MS);
         } else {
             pinnedDisabled = false;
-            active = true;
             VcamConfig.setDisabledFromOverlay(false);
-            MAIN.removeCallbacks(ticker);
-            updateUiOnMainThread();
+            active = isAnyInjectionActive();
+        }
+        MAIN.removeCallbacks(ticker);
+        updateUiOnMainThread();
+        if (shouldStayVisible()) {
             MAIN.postDelayed(ticker, TICK_MS);
         }
     }
 
     private static void updateUiOnMainThread() {
-        if (!active && !pinnedDisabled) {
+        if (!shouldStayVisible()) {
             hideOnMainThread();
             return;
         }
         boolean isDisabled = VcamConfig.isDisabled();
-        if (isDisabled && !pinnedDisabled) {
-            active = false;
-            hideOnMainThread();
-            return;
-        }
-
         Activity a = resolveForegroundActivity();
         if (a == null) return;
         LinearLayout root = ensureAttached(a);
@@ -349,46 +333,85 @@ public class PlaybackOverlay {
         TextView closeBtn = closeBtnRef != null ? closeBtnRef.get() : null;
         if (statusTv == null || rotateBtn == null || toggleBtn == null || closeBtn == null) return;
 
+        String label;
+        int mode; // 0=disabled, 1=completed, 2=live, 3=paused
+        int textColor;
+        int rotState = -1; // -1=gone, 0=off, 1=on
+        boolean showClose;
+
         if (isDisabled) {
-            statusTv.setText("⏸ 已临时关闭");
-            statusTv.setTextColor(Color.parseColor("#CBD5E1"));
-            rotateBtn.setVisibility(View.GONE);
-            toggleBtn.setText("恢复");
-            toggleBtn.setTextColor(Color.parseColor("#86EFAC"));
-            styleActionBadge(a, toggleBtn, "#4422C55E", "#7786EFAC");
-            closeBtn.setVisibility(View.VISIBLE);
+            mode = 0;
+            label = "⏸ 已临时关闭";
+            textColor = Color.parseColor("#CBD5E1");
+            rotState = -1;
+            showClose = true;
         } else {
             long totalMs = MediaSyncClock.getDurationUs() / 1000L;
             boolean completed = MediaSyncClock.isPlaybackCompleted();
+            boolean live = isAnyInjectionActive();
             long remMs = completed ? 0L : (MediaSyncClock.getRemainingUs() / 1000L);
             if (totalMs > 0L && remMs > totalMs) remMs = totalMs;
 
-            String label;
             if (completed) {
+                mode = 1;
                 label = "■ 已播完 00:00/" + formatDuration(totalMs);
-                statusTv.setTextColor(Color.parseColor("#FDE68A"));
-            } else if (totalMs > 0L) {
-                label = "● 剩 " + formatDuration(remMs) + " / 总 " + formatDuration(totalMs);
-                statusTv.setTextColor(Color.WHITE);
+                textColor = Color.parseColor("#FDE68A");
+                showClose = true;
+            } else if (live) {
+                mode = 2;
+                label = (totalMs > 0L)
+                        ? ("● 剩 " + formatDuration(remMs) + " / 总 " + formatDuration(totalMs))
+                        : "● 正在播放";
+                textColor = Color.WHITE;
+                showClose = false;
             } else {
-                label = "● 正在播放";
-                statusTv.setTextColor(Color.WHITE);
+                mode = 3;
+                if (totalMs > 0L && VcamConfig.isResumeProgress()) {
+                    label = "⏸ 剩 " + formatDuration(remMs) + " / 总 " + formatDuration(totalMs);
+                } else if (totalMs > 0L) {
+                    label = "⏸ 已关视频 / 总 " + formatDuration(totalMs);
+                } else {
+                    label = "⏸ 已关视频";
+                }
+                textColor = Color.parseColor("#CBD5E1");
+                showClose = true;
             }
-            statusTv.setText(label);
+
             if (VcamConfig.isSensorLand()) {
-                boolean rotOn = VcamConfig.isPreviewRotate();
+                rotState = VcamConfig.isPreviewRotate() ? 1 : 0;
+            }
+        }
+
+        if (!label.equals(lastRenderedText)) {
+            statusTv.setText(label);
+            lastRenderedText = label;
+        }
+        if (mode != lastRenderedMode) {
+            statusTv.setTextColor(textColor);
+            if (mode == 0) {
+                toggleBtn.setText("恢复");
+                toggleBtn.setTextColor(Color.parseColor("#86EFAC"));
+                styleActionBadge(a, toggleBtn, "#4422C55E", "#7786EFAC");
+            } else {
+                toggleBtn.setText("临时关闭");
+                toggleBtn.setTextColor(Color.parseColor("#FCA5A5"));
+                styleActionBadge(a, toggleBtn, "#44EF4444", "#77FCA5A5");
+            }
+            closeBtn.setVisibility(showClose ? View.VISIBLE : View.GONE);
+            lastRenderedMode = mode;
+        }
+        if (rotState != lastRotateBtnState) {
+            if (rotState < 0) {
+                rotateBtn.setVisibility(View.GONE);
+            } else {
+                boolean rotOn = (rotState == 1);
                 rotateBtn.setVisibility(View.VISIBLE);
                 rotateBtn.setText(rotOn ? "↻开" : "↻关");
                 rotateBtn.setTextColor(Color.parseColor(rotOn ? "#93C5FD" : "#CBD5E1"));
                 styleActionBadge(a, rotateBtn, rotOn ? "#443B82F6" : "#3364748B",
                         rotOn ? "#7793C5FD" : "#55CBD5E1");
-            } else {
-                rotateBtn.setVisibility(View.GONE);
             }
-            toggleBtn.setText("临时关闭");
-            toggleBtn.setTextColor(Color.parseColor("#FCA5A5"));
-            styleActionBadge(a, toggleBtn, "#44EF4444", "#77FCA5A5");
-            closeBtn.setVisibility(View.GONE);
+            lastRotateBtnState = rotState;
         }
 
         root.setVisibility(View.VISIBLE);
@@ -459,6 +482,11 @@ public class PlaybackOverlay {
             if (byTag instanceof ViewGroup) {
                 root.removeView(byTag);
             }
+
+            // Reset render caches since we are creating fresh child TextViews
+            lastRenderedText = "";
+            lastRenderedMode = -1;
+            lastRotateBtnState = -1;
 
             LinearLayout pill = createPillLayout(a, root);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -621,6 +649,9 @@ public class PlaybackOverlay {
         rotateBtnRef = null;
         toggleBtnRef = null;
         closeBtnRef = null;
+        lastRenderedText = "";
+        lastRenderedMode = -1;
+        lastRotateBtnState = -1;
         if (root != null) {
             try {
                 if (root.getParent() instanceof ViewGroup) {
@@ -658,7 +689,6 @@ public class PlaybackOverlay {
     }
 
     private static Activity resolveForegroundActivity() {
-        // 1. Prefer the most recently resumed live Activity from our lifecycle stack
         synchronized (STACK_LOCK) {
             for (int i = resumedStack.size() - 1; i >= 0; i--) {
                 Activity a = resumedStack.get(i).get();
@@ -667,7 +697,6 @@ public class PlaybackOverlay {
                 }
             }
         }
-        // 2. Inspect ActivityThread.mActivities for any non-paused foreground Activity
         Activity fallback = null;
         try {
             Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -696,7 +725,6 @@ public class PlaybackOverlay {
                 }
             }
         } catch (Throwable ignored) {}
-        // 3. Fallback to cached Activity reference if still alive
         Activity cached = currentActivityRef != null ? currentActivityRef.get() : null;
         if (cached != null && !cached.isFinishing() && !cached.isDestroyed()) {
             return cached;
