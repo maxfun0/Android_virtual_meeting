@@ -64,16 +64,6 @@ public class LocalSoundPlayer {
         }
     }
 
-    public static boolean isPlaying() {
-        synchronized (LOCK) {
-            try {
-                return player != null && prepared && player.isPlaying();
-            } catch (Throwable ignored) {
-                return false;
-            }
-        }
-    }
-
     /** Current local audio position in microseconds, or -1 if not actively playing. */
     public static long getCurrentPositionUs() {
         synchronized (LOCK) {

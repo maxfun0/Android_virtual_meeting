@@ -7,9 +7,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
-import android.content.res.Resources;
 import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
@@ -19,7 +17,6 @@ import android.graphics.SurfaceTexture;
 import android.hardware.Camera;
 import android.hardware.camera2.CameraCaptureSession;
 import android.hardware.camera2.CameraDevice;
-import android.hardware.camera2.CaptureFailure;
 import android.hardware.camera2.CaptureRequest;
 import android.hardware.camera2.params.InputConfiguration;
 import android.hardware.camera2.params.OutputConfiguration;
@@ -46,7 +43,6 @@ import java.util.concurrent.Executor;
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.IXposedHookZygoteInit;
 import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
@@ -83,11 +79,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     public static MediaPlayer mplayer1;
     public static Camera mcamera1;
     public int imageReaderFormat = 0;
-    public static boolean is_first_hook_build = true;
 
-    public static int onemhight;
-    public static int onemwidth;
-    public static Class camera_callback_calss;
 
     public static String video_path = "/storage/emulated/0/DCIM/Camera1/";
 
@@ -108,13 +100,9 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     private static java.lang.ref.WeakReference<android.app.Activity> previewScanActivity;
     private static boolean previewScanRunning = false;
     private static volatile Runnable previewScanNow = null;
-    private static String lastPreviewDiagSig = "";
-    private static int previewDiagCount = 0;
     public static Surface c2_virtual_surface;
     public static SurfaceTexture c2_virtual_surfaceTexture;
     public boolean need_recreate;
-    public static CameraDevice.StateCallback c2_state_cb;
-    public static CaptureRequest.Builder c2_builder;
     public static SessionConfiguration fake_sessionConfiguration;
     public static SessionConfiguration sessionConfiguration;
     public static OutputConfiguration outputConfiguration;
@@ -137,8 +125,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
 
     public static Class c2_state_callback;
     private static final java.util.Set<Class<?>> hookedCameraDeviceClasses =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
-    private static final java.util.Set<Class<?>> hookedSessionCallbackClasses =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
     private static final java.util.Set<Class<?>> hookedStateCallbackClasses =
             java.util.Collections.synchronizedSet(new java.util.HashSet<Class<?>>());
@@ -221,9 +207,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     return;
                 }
                 lastOpenCameraMs = System.currentTimeMillis();
-                c2_state_cb = (CameraDevice.StateCallback) param.args[1];
                 c2_state_callback = param.args[1].getClass();
-                is_first_hook_build = true;
                 process_camera2_init(c2_state_callback);
             }
         });
@@ -237,9 +221,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         return;
                     }
                     lastOpenCameraMs = System.currentTimeMillis();
-                    c2_state_cb = (CameraDevice.StateCallback) param.args[2];
                     c2_state_callback = param.args[2].getClass();
-                    is_first_hook_build = true;
                     process_camera2_init(c2_state_callback);
                 }
             });
@@ -296,13 +278,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
         });
 
-        XposedHelpers.findAndHookMethod("android.media.MediaRecorder", lpparam.classLoader, "setCamera", Camera.class, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                super.beforeHookedMethod(param);
-            }
-        });
-
         XposedHelpers.findAndHookMethod("android.app.Instrumentation", lpparam.classLoader, "callApplicationOnCreate", Application.class, new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam param) throws Throwable {
@@ -315,7 +290,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     } catch (Exception ee) {
                         
                     }
-                    boolean force_private = false;
                     if (toast_content != null) {//后半段用于强制私有目录
                         int auth_statue = 0;
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -337,7 +311,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             }
                         }
                         //权限判断完毕
-                        if (auth_statue < 1 || force_private) {
+                        if (auth_statue < 1) {
                             try {
                                 File baseDir = toast_content.getExternalFilesDir(null);
                                 if (baseDir == null) baseDir = toast_content.getFilesDir();
@@ -679,7 +653,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 // starts nothing, and a gate here would block every later
                 // build from ever starting the decoder. process_camera2_play()
                 // is now guarded per-surface, so re-running it is cheap.
-                c2_builder = (CaptureRequest.Builder) param.thisObject;
                 File file = new File(video_path + "virtual.mp4");
                 if (!file.exists()) {
                     return;
@@ -692,28 +665,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 process_camera2_play();
             }
         });
-
-/*        XposedHelpers.findAndHookMethod("android.hardware.Camera", lpparam.classLoader, "stopPreview", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.thisObject.equals(HookMain.origin_preview_camera) || param.thisObject.equals(HookMain.camera_onPreviewFrame) || param.thisObject.equals(HookMain.mcamera1)) {
-                    if (hw_decode_obj != null) {
-                        hw_decode_obj.stopDecode();
-                    }
-                    if (mplayer1 != null) {
-                        mplayer1.release();
-                        mplayer1 = null;
-                    }
-                    if (mMediaPlayer != null) {
-                        mMediaPlayer.release();
-                        mMediaPlayer = null;
-                    }
-                    is_someone_playing = false;
-
-                    
-                }
-            }
-        });*/
 
         XposedHelpers.findAndHookMethod("android.media.ImageReader", lpparam.classLoader, "newInstance", int.class, int.class, int.class, int.class, new XC_MethodHook() {
             @Override
@@ -845,14 +796,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             });
         } catch (Throwable ignored) {}
 
-        XposedHelpers.findAndHookMethod("android.hardware.camera2.CameraCaptureSession.CaptureCallback", lpparam.classLoader, "onCaptureFailed", CameraCaptureSession.class, CaptureRequest.class, CaptureFailure.class,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) {
-                        
 
-                    }
-                });
     }
 
     // ---- Mic injection: hook AudioRecord.read() (depth-guarded afterHookedMethod) ----
@@ -971,18 +915,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         try { XposedHelpers.findAndHookMethod("android.media.AudioRecord", cl, "read", java.nio.ByteBuffer.class, int.class, byteBufferHook); } catch (Throwable ignored) {}
         try { XposedHelpers.findAndHookMethod("android.media.AudioRecord", cl, "read", java.nio.ByteBuffer.class, int.class, int.class, byteBufferHook); } catch (Throwable ignored) {}
     }
-
-
-    // ---- Material sync from module app (ContentProvider) ----
-    private static final java.util.Set<String> reportedKeys =
-            java.util.Collections.synchronizedSet(new java.util.HashSet<String>());
-
-
-
-
-
-
-
 
     // UI landscape did not fix peer direction: Tencent likely reads
     // accelerometer/gravity to signal stream rotation. Spoof sensor
@@ -1144,8 +1076,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         }
     }
 
-
-
     static void triggerPreviewRotationCheck() {
         Runnable r = previewScanNow;
         if (r != null) {
@@ -1191,9 +1121,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     // 1. Collect currently visible video surfaces & count how many live under each ancestor
                     java.util.List<android.view.View> visibleViews = new java.util.ArrayList<>();
                     java.util.List<long[]> visibleAreas = new java.util.ArrayList<>();
-                    java.util.List<android.graphics.Rect> visibleRects = new java.util.ArrayList<>();
                     java.util.Map<android.view.View, Integer> videoCountInSubtree = new java.util.IdentityHashMap<>();
-                    android.graphics.Rect vis = new android.graphics.Rect();
                     int rootArea = Math.max(1, root.getWidth() * root.getHeight());
 
                     for (android.view.View v : allViews) {
@@ -1206,7 +1134,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         long area = (long) vw * vh;
                         visibleViews.add(v);
                         visibleAreas.add(new long[]{area});
-                        visibleRects.add(r);
 
                         android.view.View cur = v;
                         while (cur != null) {
@@ -1225,12 +1152,10 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     java.util.List<android.view.View> unknownViews = new java.util.ArrayList<>();
                     java.util.List<Long> unknownAreas = new java.util.ArrayList<>();
                     int excludedCount = 0;
-                    StringBuilder diag = new StringBuilder();
 
                     for (int i = 0; i < visibleViews.size(); i++) {
                         android.view.View v = visibleViews.get(i);
                         long area = visibleAreas.get(i)[0];
-                        android.graphics.Rect r = visibleRects.get(i);
 
                         // Check own/exclusive-branch metadata independently so toolbar text cannot poison LOCAL
                         String directLocal = findLocalPreviewReason(v, root, videoCountInSubtree);
@@ -1239,21 +1164,16 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 ? directShare
                                 : (directLocal != null ? null : findShareSubtreeReason(v, root, videoCountInSubtree));
 
-                        String tag;
                         if (directShare != null) {
-                            tag = "EXCL(" + directShare + ")";
                             excludedCount++;
                         } else if (directLocal != null) {
-                            tag = "LOCAL(" + directLocal + ")";
                             if (area > bestLocalArea) {
                                 bestLocalArea = area;
                                 bestLocal = v;
                             }
                         } else if (branchShare != null) {
-                            tag = "EXCL(" + branchShare + ")";
                             excludedCount++;
                         } else {
-                            tag = "UNK";
                             unknownViews.add(v);
                             unknownAreas.add(area);
                             if (unknownViews.size() == 1) {
@@ -1262,18 +1182,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             } else {
                                 onlyUnknown = null;
                             }
-                        }
-
-                        if (diag.length() < 950) {
-                            diag.append("[").append(tag)
-                                .append(" ").append(v.getClass().getSimpleName())
-                                .append(" id=").append(safeResName(v))
-                                .append(" ").append(v.getWidth()).append("x").append(v.getHeight())
-                                .append(" pos=").append(r.left).append(",").append(r.top)
-                                .append(" vis=").append(r.width()).append("x").append(r.height())
-                                .append(" pct=").append((area * 100L) / rootArea).append("%")
-                                .append(" p=").append(shortParentChain(v, 4))
-                                .append("]");
                         }
                     }
 
@@ -1286,15 +1194,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     //    pick ONLY the small PiP so the large shared screen stays upright.
                     android.view.View best = null;
                     long bestArea = 0;
-                    String pickMode;
                     if (bestLocal != null) {
                         best = bestLocal;
                         bestArea = bestLocalArea;
-                        pickMode = "LOCAL";
                     } else if (unknownViews.size() == 1 && onlyUnknown != null) {
                         best = onlyUnknown;
                         bestArea = onlyUnknownArea;
-                        pickMode = excludedCount > 0 ? "REMAIN_UNK" : "SOLE_UNK";
                     } else if (excludedCount == 0 && unknownViews.size() == 2) {
                         long a0 = unknownAreas.get(0);
                         long a1 = unknownAreas.get(1);
@@ -1306,28 +1211,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         if (clearAsymmetry) {
                             best = (a0 < a1) ? unknownViews.get(0) : unknownViews.get(1);
                             bestArea = smallA;
-                            pickMode = "PIP_SMALL";
-                        } else {
-                            pickMode = "SKIP_MULTI";
                         }
-                    } else if (excludedCount > 0 && unknownViews.isEmpty()) {
-                        pickMode = "SKIP_EXCL";
-                    } else if (unknownViews.size() > 1) {
-                        pickMode = "SKIP_MULTI";
-                    } else {
-                        pickMode = "SKIP_NONE";
-                    }
-
-                    String sig = pickMode + "|" + deviceOrientation + "|" + diag.toString();
-                    if (diag.length() > 0 && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 40) {
-                        lastPreviewDiagSig = sig;
-                        previewDiagCount++;
-                        try {
-                            XposedBridge.log("[VCAM][preview] orient=" + deviceOrientation
-                                    + " picked=" + (best != null ? safeResName(best) + "/" + best.getClass().getSimpleName() : "none")
-                                    + " mode=" + pickMode
-                                    + " views=" + diag.toString());
-                        } catch (Throwable ignored) {}
                     }
 
                     restoreRotatedViews(rotatedViews, best);
@@ -1622,20 +1506,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         return "";
     }
 
-    private String shortParentChain(android.view.View v, int maxDepth) {
-        StringBuilder sb = new StringBuilder();
-        android.view.ViewParent p = v.getParent();
-        for (int i = 0; i < maxDepth && p instanceof android.view.View; i++) {
-            android.view.View pv = (android.view.View) p;
-            if (i > 0) sb.append(">");
-            sb.append(pv.getClass().getSimpleName());
-            String r = safeResName(pv);
-            if (!r.isEmpty()) sb.append("#").append(r);
-            p = pv.getParent();
-        }
-        return sb.toString();
-    }
-
     private void collectPreviewViews(android.view.View v, java.util.List<android.view.View> out) {
         if (v instanceof android.view.TextureView || v instanceof android.view.SurfaceView) {
             out.add(v);
@@ -1646,18 +1516,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 collectPreviewViews(g.getChildAt(i), out);
             }
         }
-    }
-
-    private void diagReport(ClassLoader cl, String msg) {
-        try {
-            android.app.Application app = (android.app.Application)
-                    XposedHelpers.callStaticMethod(
-                            XposedHelpers.findClass("android.app.ActivityThread", cl),
-                            "currentApplication");
-            if (app != null) app.getContentResolver().call(
-                    android.net.Uri.parse("content://com.example.vcam.out"),
-                    "diag", msg, null);
-        } catch (Throwable ignored) {}
     }
 
     private void syncFromModuleAsync(final String pkg) {
@@ -2226,7 +2084,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     }
                     preview0Playing = null;
                     preview1Playing = null;
-                    is_first_hook_build = true;
                 }
                 
 
@@ -2283,7 +2140,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                 // Accidental background/lock: hardware camera closed but ImageReader
                                 // is still alive; keep VideoToFrames + audio running seamlessly!
                                 need_recreate = true;
-                                is_first_hook_build = true;
                                 return;
                             }
                         } else {
@@ -2296,7 +2152,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         c2_preview_Surfcae = null;
                         synchronized (c2_reader_surfaces) { c2_reader_surfaces.clear(); }
                         need_recreate = true;
-                        is_first_hook_build = true;
                     }
                 }
             });
@@ -2308,9 +2163,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
                     if (paramd.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
                         paramd.args[0] = Arrays.asList(create_virtual_surface());
-                        if (paramd.args[1] != null) {
-                            process_camera2Session_callback((CameraCaptureSession.StateCallback) paramd.args[1]);
-                        }
                     }
                 }
             });
@@ -2325,9 +2177,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         if (param.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
                             outputConfiguration = new OutputConfiguration(create_virtual_surface());
                             param.args[0] = Arrays.asList(outputConfiguration);
-                            if (param.args[1] != null) {
-                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
-                            }
                         }
                     }
                 });
@@ -2341,9 +2190,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     super.beforeHookedMethod(param);
                     if (param.args[0] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
                         param.args[0] = Arrays.asList(create_virtual_surface());
-                        if (param.args[1] != null) {
-                            process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[1]);
-                        }
                     }
                 }
             });
@@ -2357,9 +2203,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         super.beforeHookedMethod(param);
                         if (param.args[1] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
                             param.args[1] = Arrays.asList(create_virtual_surface());
-                            if (param.args[2] != null) {
-                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
-                            }
                         }
                     }
                 });
@@ -2375,9 +2218,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         if (param.args[1] != null && !isModuleDisabled() && new File(video_path + "virtual.mp4").exists()) {
                             outputConfiguration = new OutputConfiguration(create_virtual_surface());
                             param.args[1] = Arrays.asList(outputConfiguration);
-                            if (param.args[2] != null) {
-                                process_camera2Session_callback((CameraCaptureSession.StateCallback) param.args[2]);
-                            }
                         }
                     }
                 });
@@ -2398,7 +2238,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                                     sessionConfiguration.getExecutor(),
                                     sessionConfiguration.getStateCallback());
                             param.args[0] = fake_sessionConfiguration;
-                            process_camera2Session_callback(sessionConfiguration.getStateCallback());
                         }
                     }
                 });
@@ -2407,21 +2246,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
     private void process_a_shot_jpeg(XC_MethodHook.MethodHookParam param, int index) {
-        try {
-            
-        } catch (Exception eee) {
-            
-
-        }
         Class callback = param.args[index].getClass();
 
         XposedHelpers.findAndHookMethod(callback, "onPictureTaken", byte[].class, android.hardware.Camera.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
                 try {
-                    Camera loaclcam = (Camera) paramd.args[1];
-                    onemwidth = loaclcam.getParameters().getPreviewSize().width;
-                    onemhight = loaclcam.getParameters().getPreviewSize().height;
                     if (VcamConfig.isDisabled()) {
                         return;
                     }
@@ -2439,19 +2269,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
     private void process_a_shot_YUV(XC_MethodHook.MethodHookParam param) {
-        try {
-            
-        } catch (Exception eee) {
-            
-        }
         Class callback = param.args[1].getClass();
         XposedHelpers.findAndHookMethod(callback, "onPictureTaken", byte[].class, android.hardware.Camera.class, new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam paramd) throws Throwable {
                 try {
-                    Camera loaclcam = (Camera) paramd.args[1];
-                    onemwidth = loaclcam.getParameters().getPreviewSize().width;
-                    onemhight = loaclcam.getParameters().getPreviewSize().height;
                     if (VcamConfig.isDisabled()) {
                         return;
                     }
@@ -2484,7 +2306,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         System.arraycopy(src, 0, dst, 0, Math.min(src.length, dst.length));
                     }
                 } else {
-                    camera_callback_calss = preview_cb_class;
                     camera_onPreviewFrame = localcam;
                     try {
                         mwidth = camera_onPreviewFrame.getParameters().getPreviewSize().width;
@@ -2510,38 +2331,6 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             }
         });
     }
-
-    private void process_camera2Session_callback(CameraCaptureSession.StateCallback callback_calss){
-        if (callback_calss == null){
-            return;
-        }
-        if (!hookedSessionCallbackClasses.add(callback_calss.getClass())) {
-            return;
-        }
-        XposedHelpers.findAndHookMethod(callback_calss.getClass(), "onConfigureFailed", CameraCaptureSession.class, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                
-            }
-
-        });
-
-        XposedHelpers.findAndHookMethod(callback_calss.getClass(), "onConfigured", CameraCaptureSession.class, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                
-            }
-        });
-
-        XposedHelpers.findAndHookMethod( callback_calss.getClass(), "onClosed", CameraCaptureSession.class, new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                
-            }
-        });
-    }
-
-
 
     //以下代码来源：https://blog.csdn.net/jacke121/article/details/73888732
     private Bitmap getBMP(String file) throws Throwable {

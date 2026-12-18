@@ -80,26 +80,6 @@ public class OutProvider extends ContentProvider {
             res.putBoolean(KEY_DISABLED, disabled);
             return res;
         }
-        if ("setPreviewRotate".equals(method)) {
-            boolean enabled = extras != null
-                    ? extras.getBoolean(KEY_PREVIEW_ROTATE, false)
-                    : "true".equalsIgnoreCase(arg);
-            getContext().getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                    .edit()
-                    .putBoolean(KEY_PREVIEW_ROTATE, enabled)
-                    .commit();
-            try {
-                Intent i = new Intent(VcamConfig.ACTION_CONFIG_CHANGED);
-                i.setPackage("com.tencent.wemeet.app");
-                getContext().sendBroadcast(i);
-            } catch (Throwable ignored) {}
-            try {
-                getContext().sendBroadcast(new Intent(VcamConfig.ACTION_CONFIG_CHANGED));
-            } catch (Throwable ignored) {}
-            Bundle res = new Bundle();
-            res.putBoolean(KEY_PREVIEW_ROTATE, enabled);
-            return res;
-        }
         if ("saveProgress".equals(method)) {
             long posUs = 0L;
             if (extras != null) {

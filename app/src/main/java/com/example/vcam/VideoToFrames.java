@@ -14,20 +14,16 @@ import android.view.Surface;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.concurrent.LinkedBlockingQueue;
 
 // Modified from https://github.com/zhantong/Android-VideoToImages
-// Upgraded with flush-based seamless looping and MediaSyncClock A/V lip-sync.
+// Upgraded with MediaSyncClock A/V lip-sync and single-pass playback (hold final frame on EOS).
 public class VideoToFrames implements Runnable {
-    private static final String TAG = "VideoToFrames";
     private static final long DEFAULT_TIMEOUT_US = 10000;
-
     private static final int COLOR_FormatI420 = 1;
     private static final int COLOR_FormatNV21 = 2;
 
     private final int decodeColorFormat = MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible;
 
-    private LinkedBlockingQueue<byte[]> mQueue;
     private OutputImageFormat outputImageFormat;
     private volatile boolean stopDecode = false;
 
@@ -35,31 +31,11 @@ public class VideoToFrames implements Runnable {
     private Throwable throwable;
     private Thread childThread;
     private Surface play_surf;
-    private int rotationDegrees = 0;
     private long startPositionUs = 0L;
     private volatile long lastRenderedPtsUsField = 0L;
 
-    public void setRotationDegrees(int d) {
-        rotationDegrees = d;
-    }
-
     public void setStartPositionUs(long posUs) {
         startPositionUs = Math.max(0L, posUs);
-    }
-
-    private Callback callback;
-
-    public interface Callback {
-        void onFinishDecode();
-        void onDecodeFrame(int index);
-    }
-
-    public void setCallback(Callback callback) {
-        this.callback = callback;
-    }
-
-    public void setEnqueue(LinkedBlockingQueue<byte[]> queue) {
-        mQueue = queue;
     }
 
     public void setSaveFrames(String dir, OutputImageFormat imageFormat) throws IOException {
@@ -129,14 +105,10 @@ public class VideoToFrames implements Runnable {
                 MediaSyncClock.setDurationUs(durationUs);
             }
 
-            if (rotationDegrees != 0) {
-                mediaFormat.setInteger(MediaFormat.KEY_ROTATION, rotationDegrees);
-            }
             decoder = MediaCodec.createDecoderByType(mime);
             if (isColorFormatSupported(decodeColorFormat, decoder.getCodecInfo().getCapabilitiesForType(mime))) {
                 mediaFormat.setInteger(MediaFormat.KEY_COLOR_FORMAT, decodeColorFormat);
             }
-            // Configure & start ONCE; use flush() on loop for zero-freeze seamless looping
             decoder.configure(mediaFormat, play_surf, null, 0);
             decoder.start();
 
@@ -171,9 +143,7 @@ public class VideoToFrames implements Runnable {
         boolean wasAudioMaster = false;
         int myAudioEpoch = MediaSyncClock.getAudioEpoch();
         long catchUpTargetUs = -1L;
-        int outputFrameCount = 0;
 
-        // Honor requested start position (0 = 从头播放, >0 = 继续上次进度播放)
         long initTargetUs = startPositionUs;
         if (VcamConfig.isResumeProgress() && MediaSyncClock.isAudioActive()) {
             long audioPts = MediaSyncClock.getAudioMasterPtsUs();
@@ -191,7 +161,6 @@ public class VideoToFrames implements Runnable {
         }
 
         while (!stopDecode) {
-            // Check if audio master wrapped to a new loop epoch while video still had trailing frames
             boolean audioMasterNow = MediaSyncClock.isAudioActive();
             if (audioMasterNow) {
                 int curEpoch = MediaSyncClock.getAudioEpoch();
@@ -232,27 +201,15 @@ public class VideoToFrames implements Runnable {
                 if (doRender) {
                     long framePtsUs = Math.max(0L, info.presentationTimeUs);
 
-                    // Fast-forward silently until reaching catch-up target
                     if (catchUpTargetUs > 0 && framePtsUs + 20_000L < catchUpTargetUs) {
                         decoder.releaseOutputBuffer(outputBufferId, false);
                         continue;
                     }
                     catchUpTargetUs = -1L;
 
-                    outputFrameCount++;
-                    if (callback != null) {
-                        callback.onDecodeFrame(outputFrameCount);
-                    }
-
                     if (play_surf == null) {
                         Image image = decoder.getOutputImage(outputBufferId);
                         if (image != null) {
-                            ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-                            byte[] arr = new byte[buffer.remaining()];
-                            buffer.get(arr);
-                            if (mQueue != null) {
-                                try { mQueue.put(arr); } catch (InterruptedException ignored) {}
-                            }
                             if (outputImageFormat != null) {
                                 HookMain.data_buffer = getDataFromImage(image, COLOR_FormatNV21);
                             }
@@ -267,7 +224,6 @@ public class VideoToFrames implements Runnable {
                             wasAudioMaster = true;
                             myAudioEpoch = MediaSyncClock.getAudioEpoch();
                         }
-                        // Pace video tightly to audio master clock
                         while (!stopDecode) {
                             long masterUs = MediaSyncClock.getAudioMasterPtsUs();
                             if (masterUs < 0 || MediaSyncClock.getAudioEpoch() != myAudioEpoch) {
@@ -275,13 +231,11 @@ public class VideoToFrames implements Runnable {
                             }
                             long diffUs = framePtsUs - masterUs;
                             if (diffUs > 4_000L) {
-                                // Video ahead of audio: sleep in short responsive slices
                                 long sleepMs = Math.min(diffUs / 1000L, 25L);
                                 if (sleepMs > 0) {
                                     try { Thread.sleep(sleepMs); } catch (InterruptedException e) { break; }
                                 }
                             } else {
-                                // Video behind audio by >120ms: drop frame to catch up immediately
                                 if (diffUs < -120_000L && play_surf != null) {
                                     dropLateFrame = true;
                                 }
@@ -289,7 +243,6 @@ public class VideoToFrames implements Runnable {
                             }
                         }
                     } else {
-                        // Free-running monotonic video clock (mic injection OFF)
                         long nowNs = SystemClock.elapsedRealtimeNanos();
                         if (wasAudioMaster || !hasBaseTime) {
                             wasAudioMaster = false;
@@ -324,11 +277,7 @@ public class VideoToFrames implements Runnable {
             }
 
             if (sawOutputEOS && !stopDecode) {
-                if (callback != null) {
-                    callback.onFinishDecode();
-                }
                 MediaSyncClock.onPlaybackCompleted();
-                // Do NOT loop: hold on the final frame until camera stops or module disables.
                 while (!stopDecode) {
                     try {
                         Thread.sleep(200);

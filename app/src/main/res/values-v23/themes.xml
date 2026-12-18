@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.VCAM" parent="android:Theme.DeviceDefault.Light">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:colorAccent">@color/vcam_primary</item>
+        <item name="android:colorControlActivated">@color/vcam_primary</item>
+        <item name="android:statusBarColor">@color/vcam_bg</item>
+        <item name="android:navigationBarColor">@color/vcam_bg</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

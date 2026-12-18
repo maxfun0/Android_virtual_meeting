@@ -276,44 +276,6 @@ public class AudioInjector {
         }
     }
 
-    private static String describeAudioEnv(AudioManager am, AudioTrack track) {
-        StringBuilder sb = new StringBuilder();
-        if (am != null) {
-            try {
-                sb.append("mode=").append(am.getMode())
-                  .append(" spk=").append(am.isSpeakerphoneOn())
-                  .append(" hs=").append(isHeadsetOrBtConnected(am))
-                  .append(" vol(m=").append(am.getStreamVolume(AudioManager.STREAM_MUSIC))
-                  .append("/").append(am.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
-                  .append(",v=").append(am.getStreamVolume(AudioManager.STREAM_VOICE_CALL))
-                  .append("/").append(am.getStreamMaxVolume(AudioManager.STREAM_VOICE_CALL))
-                  .append(")");
-            } catch (Throwable ignored) {}
-        }
-        if (track != null && Build.VERSION.SDK_INT >= 23) {
-            try {
-                AudioDeviceInfo rd = track.getRoutedDevice();
-                if (rd != null) {
-                    sb.append(" routeType=").append(rd.getType())
-                      .append("(").append(rd.getProductName()).append(")");
-                } else {
-                    sb.append(" routeType=null");
-                }
-            } catch (Throwable ignored) {}
-        }
-        return sb.toString();
-    }
-
-    private static float computePeakPcm16(byte[] pcm16) {
-        int peak = 0;
-        for (int i = 0; i + 1 < pcm16.length; i += 2) {
-            int s = (short) ((pcm16[i + 1] << 8) | (pcm16[i] & 0xFF));
-            int a = s < 0 ? -s : s;
-            if (a > peak) peak = a;
-        }
-        return peak / 32768.0f;
-    }
-
     /**
      * Converts arbitrary PCM16 (1/2/N ch, e.g. 16kHz mono) into 48kHz stereo PCM16
      * (or keeps native rate when dstRate == srcRate) for universal HAL compatibility.
@@ -376,9 +338,6 @@ public class AudioInjector {
         AudioTrack created = new AudioTrack(
                 attrs, af, bufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
         if (created.getState() != AudioTrack.STATE_INITIALIZED) {
-            logInfo("[monitor] AudioTrack init failed: rate=" + rate + " ch=" + ch
-                    + " usage=" + (commUsage ? "VOICE_COMM" : "MEDIA")
-                    + " state=" + created.getState());
             try { created.release(); } catch (Throwable ignored) {}
             return null;
         }
@@ -408,18 +367,6 @@ public class AudioInjector {
         boolean forceFallbackUsage = false;
         long lastModeCheckMs = 0L;
         int idleTimeouts = 0;
-        int pktCount = 0;
-        long totalBytesWritten = 0L;
-        float maxPeak = 0f;
-        boolean loggedSummary = false;
-
-        AudioManager am = null;
-        try {
-            Context ctx = appContext != null ? appContext : VcamConfig.getContext();
-            if (ctx != null) {
-                am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-            }
-        } catch (Throwable ignored) {}
 
         try {
             while (monitorEnabled && videoSessionActive) {
@@ -483,24 +430,12 @@ public class AudioInjector {
                     }
 
                     if (track == null) {
-                        logInfo("[monitor] ALL AudioTrack configs failed! " + describeAudioEnv(am, null));
                         Thread.sleep(300);
                         continue;
                     }
-                    loggedSummary = false;
-                    pktCount = 0;
-                    totalBytesWritten = 0L;
-                    maxPeak = 0f;
-                    logInfo("[monitor] started " + trackRate + "Hz ch=" + trackCh
-                            + " usage=" + (trackComm ? "VOICE_COMM" : "MEDIA")
-                            + " state=" + track.getState() + " playState=" + track.getPlayState()
-                            + " " + describeAudioEnv(am, track));
                 } else if (track.getPlayState() != AudioTrack.PLAYSTATE_PLAYING) {
                     try { track.play(); } catch (Throwable ignored) {}
                 }
-
-                float pk = computePeakPcm16(pkt.pcm16);
-                if (pk > maxPeak) maxPeak = pk;
 
                 byte[] payload = convertMonitorPcm(pkt.pcm16, pkt.sampleRate, pkt.channels, trackRate, trackCh);
                 if (payload.length == 0) continue;
@@ -509,21 +444,10 @@ public class AudioInjector {
                 int written = track.write(payload, 0, payload.length);
                 if (!monitorEnabled || !videoSessionActive) break;
                 if (written < 0) {
-                    logInfo("[monitor] write error=" + written + " toggling usage fallback. "
-                            + describeAudioEnv(am, track));
                     forceFallbackUsage = !forceFallbackUsage;
                     releaseMonitorTrackSafe(track);
                     track = null;
                     continue;
-                }
-                pktCount++;
-                totalBytesWritten += written;
-                if (!loggedSummary && pktCount >= 25) {
-                    loggedSummary = true;
-                    logInfo("[monitor] health pkts=" + pktCount + " bytes=" + totalBytesWritten
-                            + " peak=" + String.format(java.util.Locale.US, "%.2f", maxPeak)
-                            + " src=" + pkt.sampleRate + "Hz/" + pkt.channels + "ch"
-                            + " " + describeAudioEnv(am, track));
                 }
             }
         } catch (InterruptedException ignored) {
@@ -706,20 +630,12 @@ public class AudioInjector {
         return VcamConfig.hasVideo();
     }
 
-    public static void seekToStart() {
-        seekToUs(0L);
-    }
-
     public static void seekToUs(long posUs) {
         pendingSeekUs = Math.max(0L, posUs);
         if (running) {
             resetRequested = true;
             resetSeq.incrementAndGet();
         }
-    }
-
-    public static synchronized void ensureStarted(int targetRate) {
-        ensureStarted(targetRate, 1);
     }
 
     public static synchronized void ensureStarted(int targetRate, int targetCh) {

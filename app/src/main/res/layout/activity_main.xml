@@ -2,77 +2,177 @@
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="#F4F6FB"
-    android:fillViewport="true">
+    android:background="@color/vcam_bg"
+    android:clipToPadding="false"
+    android:fillViewport="true"
+    android:overScrollMode="never">
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="16dp">
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="VCAM 虚拟摄像头"
-            android:textColor="#0F172A"
-            android:textSize="24sp"
-            android:textStyle="bold" />
-        <TextView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:text="导入视频素材，在目标应用中替换摄像头画面与声音"
-            android:textColor="#64748B"
-            android:textSize="14sp" />
-        <TextView
-            android:id="@+id/textView2"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:text="@string/Warning"
-            android:textColor="#B45309"
-            android:textSize="12sp" />
+        android:paddingStart="16dp"
+        android:paddingTop="16dp"
+        android:paddingEnd="16dp"
+        android:paddingBottom="24dp">
+
+        <!-- Header -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <LinearLayout
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:orientation="vertical">
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="VCAM"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="24sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/version_badge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:background="@drawable/pill_version"
+                        android:paddingStart="7dp"
+                        android:paddingTop="2dp"
+                        android:paddingEnd="7dp"
+                        android:paddingBottom="2dp"
+                        android:text="v4.56"
+                        android:textColor="#475569"
+                        android:textSize="11sp"
+                        android:textStyle="bold" />
+                </LinearLayout>
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="虚拟摄像头与麦克风注入"
+                    android:textColor="@color/vcam_text_secondary"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
+            <TextView
+                android:id="@+id/status_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/pill_status_idle"
+                android:paddingStart="10dp"
+                android:paddingTop="5dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="5dp"
+                android:text="待导入素材"
+                android:textColor="#475569"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+
+        <!-- Card 1: Video Material & Preview -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
             android:background="@drawable/card_bg"
             android:orientation="vertical"
-            android:padding="16dp">
-            <TextView
+            android:padding="14dp">
+
+            <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="视频素材与预览"
-                android:textColor="#0F172A"
-                android:textSize="17sp"
-                android:textStyle="bold" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="视频素材"
+                    android:textColor="@color/vcam_text_primary"
+                    android:textSize="16sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/video_status"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="未导入"
+                    android:textColor="@color/vcam_text_secondary"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
             <FrameLayout
                 android:id="@+id/preview_container"
                 android:layout_width="match_parent"
-                android:layout_height="200dp"
-                android:layout_marginTop="12dp"
+                android:layout_height="196dp"
+                android:layout_marginTop="10dp"
                 android:background="@drawable/thumb_bg">
+
                 <TextureView
                     android:id="@+id/video_preview_texture"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent" />
+
                 <ImageView
                     android:id="@+id/video_thumb"
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:scaleType="fitCenter" />
+
+                <TextView
+                    android:id="@+id/preview_empty_hint"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="center"
+                    android:gravity="center"
+                    android:text="点击下方「导入视频」选择 MP4 素材"
+                    android:textColor="#94A3B8"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/preview_meta_badge"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_gravity="top|start"
+                    android:layout_margin="10dp"
+                    android:background="@drawable/meta_badge_bg"
+                    android:paddingStart="8dp"
+                    android:paddingTop="3dp"
+                    android:paddingEnd="8dp"
+                    android:paddingBottom="3dp"
+                    android:textColor="#E2E8F0"
+                    android:textSize="11sp"
+                    android:visibility="gone" />
+
                 <TextView
                     android:id="@+id/preview_play_overlay"
-                    android:layout_width="56dp"
-                    android:layout_height="56dp"
+                    android:layout_width="54dp"
+                    android:layout_height="54dp"
                     android:layout_gravity="center"
                     android:background="@drawable/play_badge_bg"
                     android:gravity="center"
                     android:paddingStart="3dp"
                     android:text="▶"
                     android:textColor="#FFFFFF"
-                    android:textSize="22sp"
+                    android:textSize="21sp"
                     android:visibility="gone" />
             </FrameLayout>
+
             <LinearLayout
                 android:id="@+id/preview_controls"
                 android:layout_width="match_parent"
@@ -81,134 +181,388 @@
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:visibility="gone">
+
                 <Button
                     android:id="@+id/preview_play_btn"
-                    android:layout_width="56dp"
-                    android:layout_height="34dp"
+                    android:layout_width="54dp"
+                    android:layout_height="32dp"
                     android:background="@drawable/btn_secondary"
                     android:padding="0dp"
+                    android:stateListAnimator="@null"
                     android:text="播放"
-                    android:textColor="#1E3A8A"
-                    android:textSize="13sp" />
+                    android:textColor="#1D4ED8"
+                    android:textSize="12sp"
+                    android:textStyle="bold" />
+
                 <SeekBar
                     android:id="@+id/preview_seekbar"
                     android:layout_width="0dp"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="6dp"
-                    android:layout_marginEnd="6dp"
+                    android:layout_marginStart="4dp"
+                    android:layout_marginEnd="4dp"
                     android:layout_weight="1" />
+
                 <TextView
                     android:id="@+id/preview_time"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
                     android:text="00:00/00:00"
                     android:textColor="#475569"
-                    android:textSize="12sp" />
+                    android:textSize="11sp" />
+
                 <Button
                     android:id="@+id/preview_mute_btn"
-                    android:layout_width="48dp"
-                    android:layout_height="34dp"
+                    android:layout_width="46dp"
+                    android:layout_height="32dp"
                     android:layout_marginStart="6dp"
                     android:background="@drawable/btn_secondary"
                     android:padding="0dp"
+                    android:stateListAnimator="@null"
                     android:text="有声"
                     android:textColor="#334155"
                     android:textSize="12sp" />
             </LinearLayout>
-            <Button
-                android:id="@+id/import_button"
-                android:layout_width="match_parent"
-                android:layout_height="52dp"
-                android:layout_marginTop="14dp"
-                android:background="@drawable/btn_primary"
-                android:text="导入视频"
-                android:textColor="#FFFFFF"
-                android:textSize="16sp" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="10dp"
+                android:layout_marginTop="12dp"
                 android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/import_button"
+                    android:layout_width="0dp"
+                    android:layout_height="46dp"
+                    android:layout_weight="2"
+                    android:background="@drawable/btn_primary"
+                    android:stateListAnimator="@null"
+                    android:text="导入视频"
+                    android:textColor="#FFFFFF"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
                 <Button
                     android:id="@+id/clear_button"
                     android:layout_width="0dp"
-                    android:layout_height="48dp"
+                    android:layout_height="46dp"
+                    android:layout_marginStart="10dp"
                     android:layout_weight="1"
-                    android:background="@drawable/btn_secondary"
+                    android:background="@drawable/btn_danger_soft"
+                    android:stateListAnimator="@null"
                     android:text="清除素材"
-                    android:textColor="#991B1B"
-                    android:textSize="15sp" />
+                    android:textColor="@color/vcam_danger"
+                    android:textSize="14sp"
+                    android:textStyle="bold" />
             </LinearLayout>
-            <TextView
-                android:id="@+id/video_status"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginTop="12dp"
-                android:lineSpacingMultiplier="1.25"
-                android:text="当前视频：未检测"
-                android:textColor="#334155"
-                android:textSize="14sp" />
         </LinearLayout>
+
+        <!-- Card 2: Playback & Display -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             android:background="@drawable/card_bg"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:paddingStart="16dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="6dp">
+
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="播放与画面设置"
-                android:textColor="#0F172A"
-                android:textSize="17sp"
+                android:paddingBottom="6dp"
+                android:text="播放与画面"
+                android:textColor="@color/vcam_text_primary"
+                android:textSize="16sp"
                 android:textStyle="bold" />
-            <Switch
-                android:id="@+id/resume_progress_switch"
+
+            <!-- Row: Resume progress -->
+            <LinearLayout
+                android:id="@+id/row_resume_progress"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="继续上次进度播放（开启视频时续播，关=每次从头播放）"
-                android:textColor="#1E293B"
-                android:textSize="15sp" />
-            <Switch
-                android:id="@+id/sensor_land_switch"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="继续上次进度播放"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="开启视频时续播，关闭则每次从头播放"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/resume_progress_switch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/vcam_divider" />
+
+            <!-- Row: Sensor landscape -->
+            <LinearLayout
+                android:id="@+id/row_sensor_land"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="传感器伪装横屏（对方看到画面横躺时开，仅开摄像头时生效）"
-                android:textColor="#1E293B"
-                android:textSize="15sp" />
-            <Switch
-                android:id="@+id/preview_rotate_switch"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="传感器伪装横屏"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="竖拿手机对方看到画面横躺时开，仅开摄像头时生效"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/sensor_land_switch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/vcam_divider" />
+
+            <!-- Row: Preview counter-rotation -->
+            <LinearLayout
+                android:id="@+id/row_preview_rotate"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:paddingTop="8dp"
-                android:paddingBottom="8dp"
-                android:text="本地预览反旋转补偿（默认关；仅自己预览横躺时开，可能影响共享画面）"
-                android:textColor="#1E293B"
-                android:textSize="15sp" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="本地预览反旋转补偿"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="竖屏自己预览横躺时开启，自动避开对方共享屏幕"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/preview_rotate_switch"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
         </LinearLayout>
+
+        <!-- Card 3: Audio & Module Controls -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            android:layout_marginBottom="8dp"
+            android:layout_marginTop="12dp"
             android:background="@drawable/card_bg"
             android:orientation="vertical"
-            android:padding="16dp">
+            android:paddingStart="16dp"
+            android:paddingTop="14dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="6dp">
+
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="模块开关"
-                android:textColor="#0F172A"
-                android:textSize="17sp"
+                android:paddingBottom="6dp"
+                android:text="音频与模块控制"
+                android:textColor="@color/vcam_text_primary"
+                android:textSize="16sp"
                 android:textStyle="bold" />
-            <Switch android:id="@+id/switch2" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch2" android:textColor="#1E293B" android:textSize="15sp" />
-            <Switch android:id="@+id/switch3" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch3" android:textColor="#1E293B" android:textSize="15sp" />
-            <Switch android:id="@+id/switch6" android:layout_width="match_parent" android:layout_height="wrap_content" android:paddingTop="8dp" android:paddingBottom="8dp" android:text="@string/switch6" android:textColor="#1E293B" android:textSize="15sp" />
+
+            <!-- Row: Mic audio inject -->
+            <LinearLayout
+                android:id="@+id/row_mic_audio"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="把视频声音替换进麦克风"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="实时注入通话麦克风，关闭视频自动切回真麦"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switch6"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/vcam_divider" />
+
+            <!-- Row: Local monitor -->
+            <LinearLayout
+                android:id="@+id/row_play_sound"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="本地监听视频声音"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="本机同步播放视频声音，可与麦克风注入同开"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switch3"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
+
+            <View
+                android:layout_width="match_parent"
+                android:layout_height="1dp"
+                android:background="@color/vcam_divider" />
+
+            <!-- Row: Disable module -->
+            <LinearLayout
+                android:id="@+id/row_disable"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingTop="10dp"
+                android:paddingBottom="10dp">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical"
+                    android:paddingEnd="12dp">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="临时关闭模块"
+                        android:textColor="@color/vcam_text_primary"
+                        android:textSize="15sp" />
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:text="开启后直通真实摄像头与真实麦克风"
+                        android:textColor="@color/vcam_text_secondary"
+                        android:textSize="12sp" />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/switch2"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content" />
+            </LinearLayout>
         </LinearLayout>
+
+        <TextView
+            android:id="@+id/textView2"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="14dp"
+            android:gravity="center"
+            android:text="@string/Warning"
+            android:textColor="#94A3B8"
+            android:textSize="11sp" />
     </LinearLayout>
 </ScrollView>

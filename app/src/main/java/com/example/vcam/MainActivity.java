@@ -1,12 +1,12 @@
 package com.example.vcam;
 
-
 import android.Manifest;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Matrix;
 import android.graphics.SurfaceTexture;
 import android.media.AudioAttributes;
@@ -19,7 +19,6 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
-import android.provider.DocumentsContract;
 import android.view.Surface;
 import android.view.TextureView;
 import android.view.View;
@@ -42,6 +41,13 @@ import java.util.Locale;
 
 public class MainActivity extends Activity {
 
+    private TextView version_badge;
+    private TextView status_pill;
+    private TextView video_status;
+    private TextView preview_empty_hint;
+    private TextView preview_meta_badge;
+    private ImageView video_thumb;
+
     private Switch resume_progress_switch;
     private Switch sensor_land_switch;
     private Switch preview_rotate_switch;
@@ -49,8 +55,6 @@ public class MainActivity extends Activity {
     private Switch play_sound_switch;
     private Switch mic_audio_switch;
     private boolean syncingSwitches = false;
-    private TextView video_status;
-    private ImageView video_thumb;
 
     // In-app video preview player UI & state
     private FrameLayout preview_container;
@@ -62,7 +66,6 @@ public class MainActivity extends Activity {
     private TextView preview_time;
     private Button preview_mute_btn;
 
-    private SurfaceTexture previewSurfaceTexture;
     private Surface previewSurface;
     private MediaPlayer previewPlayer;
     private boolean previewPrepared = false;
@@ -97,7 +100,6 @@ public class MainActivity extends Activity {
     };
 
     private static final int REQ_IMPORT_VIDEO = 1001;
-    private static final int REQ_GRANT_TENCENT_DIR = 1002;
 
     private SharedPreferences prefs() {
         return getSharedPreferences(OutProvider.PREFS_NAME, MODE_PRIVATE);
@@ -106,6 +108,7 @@ public class MainActivity extends Activity {
     private void setPrefFlag(String key, boolean value) {
         prefs().edit().putBoolean(key, value).commit();
         notifyConfigChanged();
+        updateHeaderStatusPill();
     }
 
     private void resetSavedPlaybackProgress() {
@@ -127,7 +130,7 @@ public class MainActivity extends Activity {
 
     /**
      * One-time migration from legacy .jpg flag files to SharedPreferences,
-     * followed by cleanup of all leftover .jpg flag files.
+     * followed by cleanup of any leftover .jpg marker files.
      */
     private void migrateAndCleanLegacyFlags() {
         SharedPreferences sp = prefs();
@@ -168,25 +171,11 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (grantResults.length > 0) {
-            if (grantResults[0] == PackageManager.PERMISSION_DENIED) {
-                Toast.makeText(MainActivity.this, R.string.permission_lack_warn, Toast.LENGTH_SHORT).show();
-            } else {
-                File camera_dir = new File(Environment.getExternalStorageDirectory().getAbsolutePath() + "/DCIM/Camera1/");
-                if (!camera_dir.exists()) {
-                    camera_dir.mkdirs();
-                }
-            }
-        }
-    }
-
-    @Override
     protected void onResume() {
         super.onResume();
-        sync_statue_with_prefs();
-        update_video_status();
+        syncSwitchesWithPrefs();
+        updateVideoStatus();
+        updateHeaderStatusPill();
     }
 
     @Override
@@ -212,14 +201,19 @@ public class MainActivity extends Activity {
 
         migrateAndCleanLegacyFlags();
 
+        version_badge = findViewById(R.id.version_badge);
+        status_pill = findViewById(R.id.status_pill);
+        video_status = findViewById(R.id.video_status);
+        preview_empty_hint = findViewById(R.id.preview_empty_hint);
+        preview_meta_badge = findViewById(R.id.preview_meta_badge);
+        video_thumb = findViewById(R.id.video_thumb);
+
         resume_progress_switch = findViewById(R.id.resume_progress_switch);
         sensor_land_switch = findViewById(R.id.sensor_land_switch);
         preview_rotate_switch = findViewById(R.id.preview_rotate_switch);
         disable_switch = findViewById(R.id.switch2);
         play_sound_switch = findViewById(R.id.switch3);
         mic_audio_switch = findViewById(R.id.switch6);
-        video_status = findViewById(R.id.video_status);
-        video_thumb = findViewById(R.id.video_thumb);
 
         preview_container = findViewById(R.id.preview_container);
         preview_texture_view = findViewById(R.id.video_preview_texture);
@@ -230,27 +224,55 @@ public class MainActivity extends Activity {
         preview_time = findViewById(R.id.preview_time);
         preview_mute_btn = findViewById(R.id.preview_mute_btn);
 
+        if (version_badge != null) {
+            version_badge.setText("v" + BuildConfig.VERSION_NAME);
+        }
+
         setupPreviewPlayerUi();
+        bindRowToggle(R.id.row_resume_progress, resume_progress_switch);
+        bindRowToggle(R.id.row_sensor_land, sensor_land_switch);
+        bindRowToggle(R.id.row_preview_rotate, preview_rotate_switch);
+        bindRowToggle(R.id.row_mic_audio, mic_audio_switch);
+        bindRowToggle(R.id.row_play_sound, play_sound_switch);
+        bindRowToggle(R.id.row_disable, disable_switch);
 
         resume_progress_switch.setOnCheckedChangeListener((btn, b) -> {
             if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_RESUME_PROGRESS, b);
-            Toast.makeText(this, b ? "开启视频时将从上次进度继续播放" : "开启视频时将每次从头播放",
-                    Toast.LENGTH_SHORT).show();
         });
 
         sensor_land_switch.setOnCheckedChangeListener((btn, b) -> {
             if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_SENSOR_LAND, b);
-            Toast.makeText(this, b ? "已开启传感器伪装横屏（仅开摄像头时生效）" : "已关闭传感器伪装横屏",
-                    Toast.LENGTH_SHORT).show();
         });
 
         preview_rotate_switch.setOnCheckedChangeListener((btn, b) -> {
             if (syncingSwitches) return;
             setPrefFlag(OutProvider.KEY_PREVIEW_ROTATE, b);
-            Toast.makeText(this, b ? "已开启本地预览反旋转（悬浮窗可一键开关）" : "已关闭本地预览反旋转",
-                    Toast.LENGTH_SHORT).show();
+        });
+
+        disable_switch.setOnCheckedChangeListener((btn, b) -> {
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_DISABLED, b);
+        });
+
+        play_sound_switch.setOnCheckedChangeListener((btn, b) -> {
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_PLAY_SOUND, b);
+        });
+
+        mic_audio_switch.setOnCheckedChangeListener((btn, b) -> {
+            if (syncingSwitches) return;
+            setPrefFlag(OutProvider.KEY_MIC_ENABLED, b);
+        });
+
+        Button import_button = findViewById(R.id.import_button);
+        import_button.setOnClickListener(v -> {
+            pausePreviewPlayback();
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("video/*");
+            startActivityForResult(intent, REQ_IMPORT_VIDEO);
         });
 
         Button clear_button = findViewById(R.id.clear_button);
@@ -265,42 +287,41 @@ public class MainActivity extends Activity {
             File internal = new File(getFilesDir(), "out/virtual.mp4");
             if (internal.exists() && internal.delete()) n++;
             resetSavedPlaybackProgress();
-            getSharedPreferences("vcam", MODE_PRIVATE).edit()
-                    .putString("last_import_result", "已清除素材 " + n + " 个文件").apply();
             notifyConfigChanged();
-            Toast.makeText(this, "已清除素材 " + n + " 个文件", Toast.LENGTH_SHORT).show();
-            update_video_status();
+            Toast.makeText(this, n > 0 ? "已清除素材" : "当前无可清除素材", Toast.LENGTH_SHORT).show();
+            updateVideoStatus();
+            updateHeaderStatusPill();
         });
 
-        Button import_button = findViewById(R.id.import_button);
-        import_button.setOnClickListener(v -> {
-            pausePreviewPlayback();
-            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-            intent.addCategory(Intent.CATEGORY_OPENABLE);
-            intent.setType("video/*");
-            startActivityForResult(intent, REQ_IMPORT_VIDEO);
-        });
+        syncSwitchesWithPrefs();
+        updateVideoStatus();
+        updateHeaderStatusPill();
+    }
 
-        disable_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (syncingSwitches) return;
-            setPrefFlag(OutProvider.KEY_DISABLED, b);
-            sync_statue_with_prefs();
-        });
+    private void bindRowToggle(int rowId, Switch sw) {
+        View row = findViewById(rowId);
+        if (row != null && sw != null) {
+            row.setOnClickListener(v -> sw.toggle());
+        }
+    }
 
-        play_sound_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (syncingSwitches) return;
-            setPrefFlag(OutProvider.KEY_PLAY_SOUND, b);
-            sync_statue_with_prefs();
-        });
-
-        mic_audio_switch.setOnCheckedChangeListener((compoundButton, b) -> {
-            if (syncingSwitches) return;
-            setPrefFlag(OutProvider.KEY_MIC_ENABLED, b);
-            sync_statue_with_prefs();
-        });
-
-        sync_statue_with_prefs();
-        update_video_status();
+    private void updateHeaderStatusPill() {
+        if (status_pill == null) return;
+        boolean disabled = prefs().getBoolean(OutProvider.KEY_DISABLED, false);
+        boolean hasVid = resolveCurrentVideoFile() != null;
+        if (disabled) {
+            status_pill.setText("已临时关闭");
+            status_pill.setTextColor(Color.parseColor("#B45309"));
+            status_pill.setBackgroundResource(R.drawable.pill_status_off);
+        } else if (hasVid) {
+            status_pill.setText("已就绪");
+            status_pill.setTextColor(Color.parseColor("#15803D"));
+            status_pill.setBackgroundResource(R.drawable.pill_status_on);
+        } else {
+            status_pill.setText("待导入素材");
+            status_pill.setTextColor(Color.parseColor("#475569"));
+            status_pill.setBackgroundResource(R.drawable.pill_status_idle);
+        }
     }
 
     // ---- In-App Video Preview Player ----
@@ -309,7 +330,6 @@ public class MainActivity extends Activity {
         preview_texture_view.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
             public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
-                previewSurfaceTexture = surface;
                 if (previewSurface != null) {
                     try { previewSurface.release(); } catch (Throwable ignored) {}
                 }
@@ -339,7 +359,6 @@ public class MainActivity extends Activity {
                     try { previewSurface.release(); } catch (Throwable ignored) {}
                     previewSurface = null;
                 }
-                previewSurfaceTexture = null;
                 return true;
             }
 
@@ -382,8 +401,7 @@ public class MainActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
                 if (fromUser) {
-                    int max = seekBar.getMax();
-                    preview_time.setText(formatMs(progress) + "/" + formatMs(max));
+                    preview_time.setText(formatMs(progress) + "/" + formatMs(seekBar.getMax()));
                 }
             }
 
@@ -456,7 +474,6 @@ public class MainActivity extends Activity {
                     .setUsage(AudioAttributes.USAGE_MEDIA)
                     .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
                     .build());
-            mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             mp.setSurface(previewSurface);
             mp.setLooping(false);
             float vol = previewMuted ? 0f : 1f;
@@ -619,37 +636,15 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_GRANT_TENCENT_DIR) {
-            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
-                Uri treeUri = data.getData();
-                try {
-                    getContentResolver().takePersistableUriPermission(treeUri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-                } catch (Exception ignored) {}
-                getSharedPreferences("vcam", MODE_PRIVATE).edit()
-                        .putString("tencent_tree_uri", treeUri.toString()).apply();
-                Toast.makeText(this, "已授权，正在复制到腾讯目录...", Toast.LENGTH_SHORT).show();
-                new Thread(() -> {
-                    File dcimFile = new File(Environment.getExternalStorageDirectory().getAbsolutePath()
-                            + "/DCIM/Camera1/virtual.mp4");
-                    String r = dcimFile.exists() ? copyViaSafTree(dcimFile)
-                            : "DCIM里还没有virtual.mp4，请先导入视频";
-                    runOnUiThread(() -> {
-                        Toast.makeText(this, "SAF复制到腾讯目录：" + r, Toast.LENGTH_LONG).show();
-                        update_video_status();
-                    });
-                }).start();
-            }
-            return;
-        }
         if (requestCode != REQ_IMPORT_VIDEO || resultCode != RESULT_OK || data == null || data.getData() == null) {
             return;
         }
         releasePreviewPlayer();
         Uri uri = data.getData();
-        video_status.setText("正在导入视频...");
+        video_status.setText("正在导入…");
         new Thread(() -> {
-            String msg;
+            boolean ok = false;
+            String errMsg = null;
             try {
                 File outDir = new File(getFilesDir(), "out");
                 if (!outDir.exists()) outDir.mkdirs();
@@ -657,20 +652,16 @@ public class MainActivity extends Activity {
                 File dest = new File(outDir, "virtual.mp4");
                 try (InputStream in = getContentResolver().openInputStream(uri);
                      OutputStream out = new FileOutputStream(tmp)) {
-                    if (in == null) throw new IOException("openInputStream returned null");
+                    if (in == null) throw new IOException("无法读取所选文件");
                     byte[] buf = new byte[1024 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                     out.flush();
                 }
                 if (dest.exists()) dest.delete();
-                if (!tmp.renameTo(dest)) throw new IOException("rename failed");
+                if (!tmp.renameTo(dest)) throw new IOException("写入内部存储失败");
                 resetSavedPlaybackProgress();
-                StringBuilder sb = new StringBuilder();
-                sb.append("\nOK ").append(dest.getAbsolutePath())
-                  .append(" ").append(dest.length()).append("B");
-                sb.append("\n画面适配：原样导入，未修改视频");
-                if (has_permission()) {
+                if (hasStoragePermission()) {
                     try {
                         File dcimDir = new File(Environment.getExternalStorageDirectory()
                                 .getAbsolutePath() + "/DCIM/Camera1/");
@@ -679,7 +670,6 @@ public class MainActivity extends Activity {
                         if (dcimFile.exists()) dcimFile.delete();
                         try {
                             java.nio.file.Files.createLink(dcimFile.toPath(), dest.toPath());
-                            sb.append("\nDCIM兼容副本：硬链接（未重复拷贝）");
                         } catch (Exception linkFail) {
                             try (InputStream in = new FileInputStream(dest);
                                  OutputStream out = new FileOutputStream(dcimFile)) {
@@ -687,102 +677,49 @@ public class MainActivity extends Activity {
                                 int n;
                                 while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
                             }
-                            sb.append("\nDCIM兼容副本：已拷贝");
                         }
-                    } catch (Exception e) {
-                        sb.append("\nDCIM兼容副本失败（不影响内部素材同步）：").append(e.getMessage());
+                    } catch (Exception ignored) {
                     }
                 }
-                sb.append("\n已推送目标进程同步");
-                msg = "导入完成" + sb;
+                ok = true;
             } catch (Exception e) {
-                msg = "导入失败：" + e;
+                errMsg = e.getMessage();
             }
-            String finalMsg = msg;
-            getSharedPreferences("vcam", MODE_PRIVATE).edit()
-                    .putString("last_import_result", finalMsg).apply();
-            try {
-                Intent push = new Intent("com.example.vcam.PUSH_MATERIAL");
-                push.setPackage("com.tencent.wemeet.app");
-                sendBroadcast(push);
-            } catch (Exception ignored) {}
-            notifyConfigChanged();
+            if (ok) {
+                try {
+                    Intent push = new Intent("com.example.vcam.PUSH_MATERIAL");
+                    push.setPackage("com.tencent.wemeet.app");
+                    sendBroadcast(push);
+                } catch (Exception ignored) {}
+                notifyConfigChanged();
+            }
+            final boolean importOk = ok;
+            final String finalErr = errMsg;
             runOnUiThread(() -> {
-                Toast.makeText(this, finalMsg, Toast.LENGTH_LONG).show();
-                update_video_status();
+                Toast.makeText(this,
+                        importOk ? "导入完成，已推送同步" : ("导入失败：" + finalErr),
+                        Toast.LENGTH_SHORT).show();
+                updateVideoStatus();
+                updateHeaderStatusPill();
             });
         }).start();
     }
 
-    private String copyViaSafTree(File src) {
-        try {
-            String uriStr = getSharedPreferences("vcam", MODE_PRIVATE).getString("tencent_tree_uri", null);
-            if (uriStr == null) return "未授权";
-            Uri treeUri = Uri.parse(uriStr);
-            String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
-            Uri treeDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId);
-            Uri targetDirUri = treeDocUri;
-            if (!treeDocId.endsWith("Camera1")) {
-                Uri child = findChild(treeUri, treeDocId, "Camera1");
-                if (child == null) {
-                    child = DocumentsContract.createDocument(getContentResolver(), treeDocUri,
-                            DocumentsContract.Document.MIME_TYPE_DIR, "Camera1");
-                }
-                if (child != null) targetDirUri = child;
-            }
-            String targetDocId = DocumentsContract.getDocumentId(targetDirUri);
-            Uri existing = findChild(treeUri, targetDocId, "virtual.mp4");
-            if (existing != null) {
-                try { DocumentsContract.deleteDocument(getContentResolver(), existing); }
-                catch (Exception ignored) {}
-            }
-            Uri doc = DocumentsContract.createDocument(getContentResolver(), targetDirUri,
-                    "video/mp4", "virtual.mp4");
-            if (doc == null) return "失败：createDocument返回null";
-            try (InputStream in = new FileInputStream(src);
-                 OutputStream out = getContentResolver().openOutputStream(doc, "wt")) {
-                if (out == null) return "失败：openOutputStream返回null";
-                byte[] buf = new byte[1024 * 256];
-                int n;
-                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                out.flush();
-            }
-            return "成功";
-        } catch (Exception e) {
-            return "失败：" + e;
-        }
-    }
-
-    private Uri findChild(Uri treeUri, String parentDocId, String name) {
-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
-        try (android.database.Cursor c = getContentResolver().query(childrenUri,
-                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
-            if (c != null) {
-                while (c.moveToNext()) {
-                    if (name.equals(c.getString(1))) {
-                        return DocumentsContract.buildDocumentUriUsingTree(treeUri, c.getString(0));
-                    }
-                }
-            }
-        } catch (Exception ignored) {}
-        return null;
-    }
-
-    private void update_video_status() {
+    private void updateVideoStatus() {
         if (video_status == null) return;
         File f = resolveCurrentVideoFile();
         if (f == null) {
             releasePreviewPlayer();
             if (preview_controls != null) preview_controls.setVisibility(View.GONE);
             if (preview_play_overlay != null) preview_play_overlay.setVisibility(View.GONE);
-            String last0 = getSharedPreferences("vcam", MODE_PRIVATE).getString("last_import_result", "");
-            video_status.setText((last0.isEmpty() ? "" : "上次导入结果：\n" + last0 + "\n\n")
-                    + "当前视频：无（点导入视频选择素材）");
+            if (preview_meta_badge != null) preview_meta_badge.setVisibility(View.GONE);
+            if (preview_empty_hint != null) preview_empty_hint.setVisibility(View.VISIBLE);
             if (video_thumb != null) video_thumb.setImageDrawable(null);
+            video_status.setText("未导入");
             return;
         }
 
+        if (preview_empty_hint != null) preview_empty_hint.setVisibility(View.GONE);
         if (preview_controls != null) preview_controls.setVisibility(View.VISIBLE);
         boolean isPlayingNow = false;
         try {
@@ -792,9 +729,12 @@ public class MainActivity extends Activity {
             preview_play_overlay.setVisibility(isPlayingNow ? View.GONE : View.VISIBLE);
         }
 
+        final String sizeStr = String.format(Locale.US, "%.1f MB", f.length() / 1048576.0);
+        video_status.setText("已就绪 · " + sizeStr);
+
         final File videoFile = f;
         new Thread(() -> {
-            String meta = "";
+            String badge = sizeStr;
             Bitmap thumb = null;
             int durMs = 0;
             MediaMetadataRetriever mmr = new MediaMetadataRetriever();
@@ -804,8 +744,11 @@ public class MainActivity extends Activity {
                 String h = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
                 String dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                 durMs = dur == null ? 0 : (int) Long.parseLong(dur);
-                long sec = durMs / 1000L;
-                meta = w + "x" + h + "，" + sec + "秒，";
+                if (w != null && h != null) {
+                    badge = w + "×" + h + " · " + formatMs(durMs) + " · " + sizeStr;
+                } else if (durMs > 0) {
+                    badge = formatMs(durMs) + " · " + sizeStr;
+                }
                 Bitmap bmp = mmr.getFrameAtTime(1000000, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
                 if (bmp == null) {
                     bmp = mmr.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
@@ -820,32 +763,26 @@ public class MainActivity extends Activity {
             } finally {
                 try { mmr.release(); } catch (Exception ignored) {}
             }
-            final String metaFinal = meta;
+            final String badgeFinal = badge;
             final Bitmap thumbFinal = thumb;
             final int durFinal = durMs;
             runOnUiThread(() -> {
                 if (video_thumb != null && thumbFinal != null) {
                     video_thumb.setImageBitmap(thumbFinal);
                 }
+                if (preview_meta_badge != null) {
+                    preview_meta_badge.setText(badgeFinal);
+                    preview_meta_badge.setVisibility(View.VISIBLE);
+                }
                 if (durFinal > 0 && preview_seekbar != null && (previewPlayer == null || !previewPrepared)) {
                     preview_seekbar.setMax(durFinal);
                     preview_time.setText("00:00/" + formatMs(durFinal));
                 }
-                if (!metaFinal.isEmpty() && video_status != null) {
-                    String cur = video_status.getText().toString();
-                    if (!cur.contains(metaFinal)) {
-                        video_status.setText(cur.replace("当前视频：", "当前视频：" + metaFinal));
-                    }
-                }
             });
         }).start();
-        String last = getSharedPreferences("vcam", MODE_PRIVATE).getString("last_import_result", "");
-        video_status.setText((last.isEmpty() ? "" : "上次导入结果：\n" + last + "\n\n")
-                + "当前视频：" + String.format("%.1f MB", f.length() / 1048576.0)
-                + "\n" + f.getAbsolutePath());
     }
 
-    private boolean has_permission() {
+    private boolean hasStoragePermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             return Environment.isExternalStorageManager();
         }
@@ -856,7 +793,7 @@ public class MainActivity extends Activity {
         return true;
     }
 
-    private void sync_statue_with_prefs() {
+    private void syncSwitchesWithPrefs() {
         SharedPreferences sp = prefs();
         syncingSwitches = true;
         try {

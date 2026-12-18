@@ -32,15 +32,11 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedHelpers;
 
 /**
- * Resilient, draggable, zero-permission in-app floating HUD attached to the foreground
+ * Draggable, zero-permission in-app floating HUD attached to the foreground
  * Activity's DecorView.
- *
- * Behavior:
- * - Appears when virtual video / mic injection starts.
- * - Stays visible when the user closes video in the meeting (switches to paused/standby
- *   status with remaining/total duration and a manual "×" dismiss button).
- * - Hides only when the user explicitly taps "×" (reappears automatically next time video starts).
- * - Tracks the live resumed Activity stack and keeps normalized drag coordinates within bounds.
+ * - Shows remaining / total duration and playback state.
+ * - Stays visible in paused/standby state when video closes until user taps "×".
+ * - Provides one-tap "临时关闭 / 恢复" module control without leaving the meeting.
  */
 public class PlaybackOverlay {
 
@@ -61,15 +57,13 @@ public class PlaybackOverlay {
     private static volatile WeakReference<Activity> currentActivityRef = null;
     private static volatile WeakReference<LinearLayout> hudRootRef = null;
     private static volatile WeakReference<TextView> statusViewRef = null;
-    private static volatile WeakReference<TextView> rotateBtnRef = null;
     private static volatile WeakReference<TextView> toggleBtnRef = null;
     private static volatile WeakReference<TextView> closeBtnRef = null;
     private static volatile WeakReference<View> watchedDecorRef = null;
 
-    // Cache last rendered text/style signature to avoid unnecessary layout churn
+    // Cache last rendered text/style state to avoid unnecessary layout churn
     private static String lastRenderedText = "";
     private static int lastRenderedMode = -1; // 0=disabled, 1=completed, 2=live, 3=paused
-    private static int lastRotateBtnState = -1; // -1=gone, 0=off, 1=on
 
     // Normalized position in [0, 1] relative to draggable area; <0 means default top-left
     private static volatile float savedFracX = -1f;
@@ -197,10 +191,6 @@ public class PlaybackOverlay {
         }
     }
 
-    public static boolean isPinnedDisabled() {
-        return pinnedDisabled;
-    }
-
     private static void onActivityResumed(Activity activity) {
         if (activity == null) return;
         pushToResumedStack(activity);
@@ -220,7 +210,6 @@ public class PlaybackOverlay {
         }
     }
 
-    /** Fast-path self-healing check called during active playback loops. */
     public static void ensureVisibleIfActive() {
         if (!active && !pinnedDisabled && !VcamConfig.isDisabled()) {
             onVideoStarted();
@@ -263,8 +252,6 @@ public class PlaybackOverlay {
 
     public static void onVideoStopped() {
         active = false;
-        // Keep the floating pill visible in paused/standby mode when video is closed,
-        // unless the user explicitly dismissed it via "×".
         if (userDismissed) {
             MAIN.removeCallbacks(ticker);
             MAIN.post(PlaybackOverlay::hideOnMainThread);
@@ -288,12 +275,6 @@ public class PlaybackOverlay {
         pinnedDisabled = false;
         MAIN.removeCallbacks(ticker);
         MAIN.post(PlaybackOverlay::hideOnMainThread);
-    }
-
-    private static void onToggleRotateClicked() {
-        boolean next = !VcamConfig.isPreviewRotate();
-        VcamConfig.setPreviewRotateFromOverlay(next);
-        updateUiOnMainThread();
     }
 
     private static void onToggleDisableClicked() {
@@ -328,22 +309,19 @@ public class PlaybackOverlay {
         if (root == null) return;
 
         TextView statusTv = statusViewRef != null ? statusViewRef.get() : null;
-        TextView rotateBtn = rotateBtnRef != null ? rotateBtnRef.get() : null;
         TextView toggleBtn = toggleBtnRef != null ? toggleBtnRef.get() : null;
         TextView closeBtn = closeBtnRef != null ? closeBtnRef.get() : null;
-        if (statusTv == null || rotateBtn == null || toggleBtn == null || closeBtn == null) return;
+        if (statusTv == null || toggleBtn == null || closeBtn == null) return;
 
         String label;
         int mode; // 0=disabled, 1=completed, 2=live, 3=paused
         int textColor;
-        int rotState = -1; // -1=gone, 0=off, 1=on
         boolean showClose;
 
         if (isDisabled) {
             mode = 0;
             label = "⏸ 已临时关闭";
             textColor = Color.parseColor("#CBD5E1");
-            rotState = -1;
             showClose = true;
         } else {
             long totalMs = MediaSyncClock.getDurationUs() / 1000L;
@@ -376,10 +354,6 @@ public class PlaybackOverlay {
                 textColor = Color.parseColor("#CBD5E1");
                 showClose = true;
             }
-
-            if (VcamConfig.isSensorLand()) {
-                rotState = VcamConfig.isPreviewRotate() ? 1 : 0;
-            }
         }
 
         if (!label.equals(lastRenderedText)) {
@@ -391,27 +365,14 @@ public class PlaybackOverlay {
             if (mode == 0) {
                 toggleBtn.setText("恢复");
                 toggleBtn.setTextColor(Color.parseColor("#86EFAC"));
-                styleActionBadge(a, toggleBtn, "#4422C55E", "#7786EFAC");
+                styleActionBadge(a, toggleBtn, "#4022C55E", "#8886EFAC");
             } else {
                 toggleBtn.setText("临时关闭");
                 toggleBtn.setTextColor(Color.parseColor("#FCA5A5"));
-                styleActionBadge(a, toggleBtn, "#44EF4444", "#77FCA5A5");
+                styleActionBadge(a, toggleBtn, "#40EF4444", "#88FCA5A5");
             }
             closeBtn.setVisibility(showClose ? View.VISIBLE : View.GONE);
             lastRenderedMode = mode;
-        }
-        if (rotState != lastRotateBtnState) {
-            if (rotState < 0) {
-                rotateBtn.setVisibility(View.GONE);
-            } else {
-                boolean rotOn = (rotState == 1);
-                rotateBtn.setVisibility(View.VISIBLE);
-                rotateBtn.setText(rotOn ? "↻开" : "↻关");
-                rotateBtn.setTextColor(Color.parseColor(rotOn ? "#93C5FD" : "#CBD5E1"));
-                styleActionBadge(a, rotateBtn, rotOn ? "#443B82F6" : "#3364748B",
-                        rotOn ? "#7793C5FD" : "#55CBD5E1");
-            }
-            lastRotateBtnState = rotState;
         }
 
         root.setVisibility(View.VISIBLE);
@@ -483,10 +444,8 @@ public class PlaybackOverlay {
                 root.removeView(byTag);
             }
 
-            // Reset render caches since we are creating fresh child TextViews
             lastRenderedText = "";
             lastRenderedMode = -1;
-            lastRotateBtnState = -1;
 
             LinearLayout pill = createPillLayout(a, root);
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
@@ -512,15 +471,15 @@ public class PlaybackOverlay {
         box.setTag(OVERLAY_TAG);
         box.setOrientation(LinearLayout.HORIZONTAL);
         box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(dp(a, 10), dp(a, 5), dp(a, 6), dp(a, 5));
+        box.setPadding(dp(a, 11), dp(a, 6), dp(a, 7), dp(a, 6));
         box.setElevation(dp(a, 48));
         box.setTranslationZ(dp(a, 48));
 
         GradientDrawable bg = new GradientDrawable();
         bg.setShape(GradientDrawable.RECTANGLE);
-        bg.setCornerRadius(dp(a, 18));
-        bg.setColor(Color.parseColor("#D90F172A"));
-        bg.setStroke(dp(a, 1), Color.parseColor("#66FFFFFF"));
+        bg.setCornerRadius(dp(a, 20));
+        bg.setColor(Color.parseColor("#E00F172A"));
+        bg.setStroke(dp(a, 1), Color.parseColor("#4DFFFFFF"));
         box.setBackground(bg);
 
         TextView statusTv = new TextView(a);
@@ -533,36 +492,24 @@ public class PlaybackOverlay {
         View divider = new View(a);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(dp(a, 1), dp(a, 14));
         divLp.leftMargin = dp(a, 8);
-        divLp.rightMargin = dp(a, 6);
-        divider.setBackgroundColor(Color.parseColor("#44FFFFFF"));
+        divLp.rightMargin = dp(a, 7);
+        divider.setBackgroundColor(Color.parseColor("#38FFFFFF"));
         box.addView(divider, divLp);
-
-        TextView rotateBtn = new TextView(a);
-        rotateBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        rotateBtn.setTypeface(Typeface.DEFAULT_BOLD);
-        rotateBtn.setSingleLine(true);
-        LinearLayout.LayoutParams rotLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rotLp.rightMargin = dp(a, 5);
-        rotateBtn.setPadding(dp(a, 7), dp(a, 3), dp(a, 7), dp(a, 3));
-        rotateBtn.setVisibility(View.GONE);
-        rotateBtn.setOnClickListener(v -> onToggleRotateClicked());
-        box.addView(rotateBtn, rotLp);
 
         TextView toggleBtn = new TextView(a);
         toggleBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
         toggleBtn.setTypeface(Typeface.DEFAULT_BOLD);
         toggleBtn.setSingleLine(true);
-        toggleBtn.setPadding(dp(a, 8), dp(a, 3), dp(a, 8), dp(a, 3));
+        toggleBtn.setPadding(dp(a, 9), dp(a, 3), dp(a, 9), dp(a, 3));
         toggleBtn.setOnClickListener(v -> onToggleDisableClicked());
         box.addView(toggleBtn);
 
         TextView closeBtn = new TextView(a);
         closeBtn.setText("×");
-        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+        closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f);
         closeBtn.setTypeface(Typeface.DEFAULT_BOLD);
         closeBtn.setTextColor(Color.parseColor("#94A3B8"));
-        closeBtn.setPadding(dp(a, 6), dp(a, 1), dp(a, 5), dp(a, 1));
+        closeBtn.setPadding(dp(a, 7), dp(a, 0), dp(a, 5), dp(a, 1));
         closeBtn.setVisibility(View.GONE);
         closeBtn.setOnClickListener(v -> dismissCompletely());
         box.addView(closeBtn);
@@ -622,7 +569,6 @@ public class PlaybackOverlay {
         statusTv.setOnTouchListener(dragListener);
 
         statusViewRef = new WeakReference<>(statusTv);
-        rotateBtnRef = new WeakReference<>(rotateBtn);
         toggleBtnRef = new WeakReference<>(toggleBtn);
         closeBtnRef = new WeakReference<>(closeBtn);
         return box;
@@ -646,12 +592,10 @@ public class PlaybackOverlay {
         LinearLayout root = hudRootRef != null ? hudRootRef.get() : null;
         hudRootRef = null;
         statusViewRef = null;
-        rotateBtnRef = null;
         toggleBtnRef = null;
         closeBtnRef = null;
         lastRenderedText = "";
         lastRenderedMode = -1;
-        lastRotateBtnState = -1;
         if (root != null) {
             try {
                 if (root.getParent() instanceof ViewGroup) {

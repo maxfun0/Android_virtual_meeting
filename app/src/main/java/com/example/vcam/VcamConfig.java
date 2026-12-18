@@ -178,31 +178,6 @@ public class VcamConfig {
         }
     }
 
-    /**
-     * One-tap live toggle for local preview counter-rotation directly from the floating pill.
-     * Applies immediately in-memory and persists to OutProvider asynchronously.
-     */
-    public static void setPreviewRotateFromOverlay(boolean enabled) {
-        rawPreviewRotate = enabled;
-        boolean active = !disabled && hasVideo;
-        previewRotate = active && enabled;
-        lastRefreshMs = System.currentTimeMillis();
-        HookMain.triggerPreviewRotationCheck();
-        try {
-            refreshExecutor.execute(() -> {
-                Context ctx = getContext();
-                if (ctx == null) return;
-                try {
-                    Bundle extras = new Bundle();
-                    extras.putBoolean(OutProvider.KEY_PREVIEW_ROTATE, enabled);
-                    ctx.getContentResolver().call(PROVIDER_URI, "setPreviewRotate", null, extras);
-                } catch (Throwable ignored) {
-                }
-            });
-        } catch (Throwable ignored) {
-        }
-    }
-
     private static void doRefreshSync() {
         lastRefreshMs = System.currentTimeMillis();
         Context ctx = getContext();
