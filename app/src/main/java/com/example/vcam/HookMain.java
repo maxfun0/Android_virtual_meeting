@@ -1154,12 +1154,17 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
     }
 
     // Opt-in local preview counter-rotation (default OFF via KEY_PREVIEW_ROTATE).
-    // Improvements in v4.52:
-    // - CamelCase/token-aware deny-list scoped within ViewPager page boundaries (prevents rotating shared PPTs).
-    // - Scans sibling/descendant TextViews inside the same page container for share-screen markers.
-    // - Positive local-preview matching takes priority over unlabeled candidates.
-    // - Checks getGlobalVisibleRect() so off-screen cached ViewPager pages are ignored.
-    // - Logs candidate metadata once per layout signature to XposedBridge.log ("[VCAM][preview]").
+    // Improvements in v4.55:
+    // - Computes LCA (videoCountInSubtree) across visible video surfaces so each view's
+    //   ancestor walk & subtree hint scan strictly stay inside its own exclusive branch
+    //   (prevents meeting-level toolbars/banners containing "共享屏幕" from contaminating local preview).
+    // - Skips toolbar/button widgets during subtree hint scan.
+    // - Fixes v4.54 SKIP_EXCL bug: when shared screen is excluded and 1 unexcluded view remains,
+    //   rotate that sole remaining view instead of leaving local preview sideways.
+    // - Adds asymmetric 2-view PiP fallback (PIP_SMALL): when 2 unlabeled views exist and one is
+    //   clearly a large stage (>=24% screen) while the other is a small corner PiP (<=20% and <=1/3
+    //   of stage), rotate ONLY the small PiP without touching the large shared screen.
+    // - Always checks direct LOCAL hints independently before broader share hints.
     private void hookPreviewViewRotation(ClassLoader cl) {
         try {
             final java.util.Set<android.view.View> rotatedViews =
@@ -1180,44 +1185,78 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     android.view.View root = a.getWindow().getDecorView();
                     if (root == null || root.getWidth() <= 0 || root.getHeight() <= 0) return;
 
-                    java.util.List<android.view.View> views = new java.util.ArrayList<>();
-                    collectPreviewViews(root, views);
+                    java.util.List<android.view.View> allViews = new java.util.ArrayList<>();
+                    collectPreviewViews(root, allViews);
+
+                    // 1. Collect currently visible video surfaces & count how many live under each ancestor
+                    java.util.List<android.view.View> visibleViews = new java.util.ArrayList<>();
+                    java.util.List<long[]> visibleAreas = new java.util.ArrayList<>();
+                    java.util.List<android.graphics.Rect> visibleRects = new java.util.ArrayList<>();
+                    java.util.Map<android.view.View, Integer> videoCountInSubtree = new java.util.IdentityHashMap<>();
+                    android.graphics.Rect vis = new android.graphics.Rect();
+                    int rootArea = Math.max(1, root.getWidth() * root.getHeight());
+
+                    for (android.view.View v : allViews) {
+                        if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                        android.graphics.Rect r = new android.graphics.Rect();
+                        if (!v.getGlobalVisibleRect(r)) continue;
+                        int vw = r.width();
+                        int vh = r.height();
+                        if (vw < 80 || vh < 80) continue;
+                        long area = (long) vw * vh;
+                        visibleViews.add(v);
+                        visibleAreas.add(new long[]{area});
+                        visibleRects.add(r);
+
+                        android.view.View cur = v;
+                        while (cur != null) {
+                            Integer cnt = videoCountInSubtree.get(cur);
+                            videoCountInSubtree.put(cur, cnt == null ? 1 : (cnt + 1));
+                            if (cur == root) break;
+                            android.view.ViewParent p = cur.getParent();
+                            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+                        }
+                    }
 
                     android.view.View bestLocal = null;
                     long bestLocalArea = 0;
                     android.view.View onlyUnknown = null;
                     long onlyUnknownArea = 0;
-                    int unknownCount = 0;
+                    java.util.List<android.view.View> unknownViews = new java.util.ArrayList<>();
+                    java.util.List<Long> unknownAreas = new java.util.ArrayList<>();
                     int excludedCount = 0;
                     StringBuilder diag = new StringBuilder();
-                    android.graphics.Rect vis = new android.graphics.Rect();
-                    int rootArea = Math.max(1, root.getWidth() * root.getHeight());
 
-                    for (android.view.View v : views) {
-                        if (!v.isShown() || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
-                        if (!v.getGlobalVisibleRect(vis)) continue;
-                        int vw = vis.width();
-                        int vh = vis.height();
-                        if (vw < 80 || vh < 80) continue;
-                        long area = (long) vw * vh;
+                    for (int i = 0; i < visibleViews.size(); i++) {
+                        android.view.View v = visibleViews.get(i);
+                        long area = visibleAreas.get(i)[0];
+                        android.graphics.Rect r = visibleRects.get(i);
 
-                        String excludeReason = findShareOrRemoteReason(v, root);
-                        String localReason = (excludeReason == null) ? findLocalPreviewReason(v, root) : null;
+                        // Check own/exclusive-branch metadata independently so toolbar text cannot poison LOCAL
+                        String directLocal = findLocalPreviewReason(v, root, videoCountInSubtree);
+                        String directShare = findShareDirectReason(v, root, videoCountInSubtree);
+                        String branchShare = (directShare != null)
+                                ? directShare
+                                : (directLocal != null ? null : findShareSubtreeReason(v, root, videoCountInSubtree));
 
                         String tag;
-                        if (excludeReason != null) {
-                            tag = "EXCL(" + excludeReason + ")";
+                        if (directShare != null) {
+                            tag = "EXCL(" + directShare + ")";
                             excludedCount++;
-                        } else if (localReason != null) {
-                            tag = "LOCAL(" + localReason + ")";
+                        } else if (directLocal != null) {
+                            tag = "LOCAL(" + directLocal + ")";
                             if (area > bestLocalArea) {
                                 bestLocalArea = area;
                                 bestLocal = v;
                             }
+                        } else if (branchShare != null) {
+                            tag = "EXCL(" + branchShare + ")";
+                            excludedCount++;
                         } else {
                             tag = "UNK";
-                            unknownCount++;
-                            if (unknownCount == 1) {
+                            unknownViews.add(v);
+                            unknownAreas.add(area);
+                            if (unknownViews.size() == 1) {
                                 onlyUnknown = v;
                                 onlyUnknownArea = area;
                             } else {
@@ -1225,22 +1264,26 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                             }
                         }
 
-                        if (diag.length() < 900) {
+                        if (diag.length() < 950) {
                             diag.append("[").append(tag)
                                 .append(" ").append(v.getClass().getSimpleName())
                                 .append(" id=").append(safeResName(v))
                                 .append(" ").append(v.getWidth()).append("x").append(v.getHeight())
-                                .append(" vis=").append(vw).append("x").append(vh)
+                                .append(" pos=").append(r.left).append(",").append(r.top)
+                                .append(" vis=").append(r.width()).append("x").append(r.height())
                                 .append(" pct=").append((area * 100L) / rootArea).append("%")
                                 .append(" p=").append(shortParentChain(v, 4))
                                 .append("]");
                         }
                     }
 
-                    // Strict selection to avoid rotating peer video or shared screen:
-                    // 1) Prefer an explicit LOCAL preview match.
-                    // 2) Only fall back to an unlabeled (UNK) view when it is the SOLE visible
-                    //    video surface AND no EXCL share/remote view exists on screen.
+                    // Selection priority:
+                    // 1) Explicit LOCAL preview match (within exclusive branch below multi-view LCA).
+                    // 2) Sole remaining UNK view (works BOTH when no share screen exists AND when the
+                    //    shared screen was excluded as EXCL — fixes v4.54 SKIP_EXCL regression!).
+                    // 3) Asymmetric 2-view screen-share layout (PIP_SMALL): when both views are unlabeled
+                    //    with 1 large stage (>=24% screen) and 1 small PiP (<=20% screen and <=1/3 of stage),
+                    //    pick ONLY the small PiP so the large shared screen stays upright.
                     android.view.View best = null;
                     long bestArea = 0;
                     String pickMode;
@@ -1248,27 +1291,42 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                         best = bestLocal;
                         bestArea = bestLocalArea;
                         pickMode = "LOCAL";
-                    } else if (excludedCount == 0 && unknownCount == 1 && onlyUnknown != null) {
+                    } else if (unknownViews.size() == 1 && onlyUnknown != null) {
                         best = onlyUnknown;
                         bestArea = onlyUnknownArea;
-                        pickMode = "SOLE_UNK";
-                    } else if (excludedCount > 0) {
+                        pickMode = excludedCount > 0 ? "REMAIN_UNK" : "SOLE_UNK";
+                    } else if (excludedCount == 0 && unknownViews.size() == 2) {
+                        long a0 = unknownAreas.get(0);
+                        long a1 = unknownAreas.get(1);
+                        long bigA = Math.max(a0, a1);
+                        long smallA = Math.min(a0, a1);
+                        boolean clearAsymmetry = bigA >= (rootArea * 24L) / 100L
+                                && smallA <= (rootArea * 20L) / 100L
+                                && smallA * 3L <= bigA;
+                        if (clearAsymmetry) {
+                            best = (a0 < a1) ? unknownViews.get(0) : unknownViews.get(1);
+                            bestArea = smallA;
+                            pickMode = "PIP_SMALL";
+                        } else {
+                            pickMode = "SKIP_MULTI";
+                        }
+                    } else if (excludedCount > 0 && unknownViews.isEmpty()) {
                         pickMode = "SKIP_EXCL";
-                    } else if (unknownCount > 1) {
+                    } else if (unknownViews.size() > 1) {
                         pickMode = "SKIP_MULTI";
                     } else {
                         pickMode = "SKIP_NONE";
                     }
 
-                    String sig = diag.toString();
-                    if (!sig.isEmpty() && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 30) {
+                    String sig = pickMode + "|" + deviceOrientation + "|" + diag.toString();
+                    if (diag.length() > 0 && !sig.equals(lastPreviewDiagSig) && previewDiagCount < 40) {
                         lastPreviewDiagSig = sig;
                         previewDiagCount++;
                         try {
                             XposedBridge.log("[VCAM][preview] orient=" + deviceOrientation
                                     + " picked=" + (best != null ? safeResName(best) + "/" + best.getClass().getSimpleName() : "none")
                                     + " mode=" + pickMode
-                                    + " views=" + sig);
+                                    + " views=" + diag.toString());
                         } catch (Throwable ignored) {}
                     }
 
@@ -1276,7 +1334,7 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                     if (best == null) return;
                     float wantRotation = deviceOrientation == 0 ? -90f
                             : deviceOrientation == 2 ? 180f : 0f;
-                    // Avoid over-scaling small PiP containers beyond their box
+                    // Only scale up full-screen local preview (>=40% area); keep corner PiP at 1.0x
                     float wantScale = (deviceOrientation == 0 && bestArea >= (rootArea * 40L) / 100L) ? 1.7f : 1f;
                     if (best.getRotation() != wantRotation
                             || best.getScaleX() != wantScale
@@ -1342,13 +1400,13 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                   .toLowerCase(java.util.Locale.US);
     }
 
-    private static boolean containsWordToken(String spacedLower, String[] tokens) {
-        if (spacedLower.isEmpty()) return false;
+    private static String findWordToken(String spacedLower, String[] tokens) {
+        if (spacedLower.isEmpty()) return null;
         String padded = " " + spacedLower + " ";
         for (String t : tokens) {
-            if (padded.contains(" " + t + " ")) return true;
+            if (padded.contains(" " + t + " ")) return t;
         }
-        return false;
+        return null;
     }
 
     private static boolean isPageBoundary(android.view.View v, android.view.View decorRoot) {
@@ -1356,6 +1414,12 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         String cls = v.getClass().getName().toLowerCase(java.util.Locale.US);
         return cls.contains("viewpager") || cls.contains("recyclerview")
                 || cls.contains("decorview") || cls.contains("horizontalscrollview");
+    }
+
+    private static boolean isMultiVideoAncestor(android.view.View v,
+                                                java.util.Map<android.view.View, Integer> videoCountInSubtree) {
+        Integer c = videoCountInSubtree.get(v);
+        return c != null && c >= 2;
     }
 
     private String matchShareKeyword(String raw) {
@@ -1370,10 +1434,11 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
             if (raw.contains(k)) return k;
         }
         String[] compactKeys = {
-                "screenshare", "sharescreen", "docshare", "whiteboard",
-                "watchshare", "remotevideo", "remoteview", "remoterender",
+                "screenshare", "sharescreen", "sharescreencontainer", "screenshareview",
+                "sharestage", "sharedoc", "docshare", "docview", "pptview", "pdfview",
+                "whiteboard", "watchshare", "remotevideo", "remoteview", "remoterender",
                 "remotesurface", "shareview", "sharecontainer", "sharecontent",
-                "sharerender", "sharelayout", "photoview", "subsampling", "txremote"
+                "sharerender", "sharelayout", "photoview", "subsampling", "txremote", "txshare"
         };
         for (String k : compactKeys) {
             if (compact.contains(k)) return k;
@@ -1383,29 +1448,30 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
                 "slide", "slides", "annot", "annotation", "doodle",
                 "laser", "presenter", "board", "zoom", "zoomable"
         };
-        if (containsWordToken(norm, wordKeys)) return norm.trim();
-        return null;
+        return findWordToken(norm, wordKeys);
     }
 
     private String matchLocalKeyword(String raw) {
         if (raw == null || raw.isEmpty()) return null;
         String norm = normalizeTokens(raw);
         String compact = norm.replace(" ", "");
-        String[] cnKeys = {"本地", "预览", "摄像头", "镜像", "我的视频"};
+        String[] cnKeys = {"本地", "预览", "摄像头", "镜像", "我的视频", "自己"};
         for (String k : cnKeys) {
             if (raw.contains(k)) return k;
         }
-        String[] compactKeys = {"localvideo", "localpreview", "localrender", "myvideo", "txlocal", "camerapreview"};
+        String[] compactKeys = {
+                "localvideo", "localpreview", "localrender", "myvideo", "txlocal",
+                "camerapreview", "selfview", "selfvideo", "selfpreview", "selfrender",
+                "ownvideo", "camview", "myself"
+        };
         for (String k : compactKeys) {
             if (compact.contains(k)) return k;
         }
         String[] wordKeys = {"local", "self", "preview", "camera", "capture", "mirror"};
-        if (containsWordToken(norm, wordKeys)) return norm.trim();
-        return null;
+        return findWordToken(norm, wordKeys);
     }
 
     private String inspectViewSelfMetadata(android.view.View v, boolean shareMode) {
-        // Check class + up to 3 superclasses
         Class<?> c = v.getClass();
         for (int i = 0; c != null && i < 3; i++) {
             String name = c.getName();
@@ -1432,56 +1498,92 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         return null;
     }
 
-    private String findShareOrRemoteReason(android.view.View view, android.view.View decorRoot) {
+    private android.view.View findExclusiveBranchRoot(android.view.View view, android.view.View decorRoot,
+                                                      java.util.Map<android.view.View, Integer> videoCountInSubtree) {
         android.view.View cur = view;
-        android.view.View pageRoot = view;
+        android.view.View branchRoot = view;
         for (int depth = 0; cur != null && depth < 8; depth++) {
+            if (isPageBoundary(cur, decorRoot)) break;
+            if (cur != view && isMultiVideoAncestor(cur, videoCountInSubtree)) break;
+            branchRoot = cur;
+            android.view.ViewParent p = cur.getParent();
+            cur = (p instanceof android.view.View) ? (android.view.View) p : null;
+        }
+        return branchRoot;
+    }
+
+    private String findShareDirectReason(android.view.View view, android.view.View decorRoot,
+                                         java.util.Map<android.view.View, Integer> videoCountInSubtree) {
+        android.view.View cur = view;
+        for (int depth = 0; cur != null && depth < 6; depth++) {
             try {
                 if (isPageBoundary(cur, decorRoot)) break;
-                pageRoot = cur;
+                if (cur != view && isMultiVideoAncestor(cur, videoCountInSubtree)) break;
                 String m = inspectViewSelfMetadata(cur, true);
                 if (m != null) return m;
             } catch (Throwable ignored) {}
             android.view.ViewParent p = cur.getParent();
             cur = (p instanceof android.view.View) ? (android.view.View) p : null;
         }
-        // Also scan limited siblings/descendants inside this ViewPager page for share indicators
-        if (pageRoot instanceof android.view.ViewGroup && pageRoot != view) {
+        return null;
+    }
+
+    private String findShareSubtreeReason(android.view.View view, android.view.View decorRoot,
+                                          java.util.Map<android.view.View, Integer> videoCountInSubtree) {
+        android.view.View branchRoot = findExclusiveBranchRoot(view, decorRoot, videoCountInSubtree);
+        if (branchRoot instanceof android.view.ViewGroup && branchRoot != view) {
             int[] budget = new int[]{80};
-            String sub = scanSubtreeForShareHints(pageRoot, budget);
-            if (sub != null) return sub;
+            return scanSubtreeForShareHints(branchRoot, budget);
         }
         return null;
+    }
+
+    private static boolean isControlChromeView(android.view.View v, String resName) {
+        if (v instanceof android.widget.Button
+                || v instanceof android.widget.ImageButton
+                || v instanceof android.widget.CompoundButton) {
+            return true;
+        }
+        if (resName != null && !resName.isEmpty()) {
+            String low = resName.toLowerCase(java.util.Locale.US);
+            String[] chromeKeys = {"btn", "button", "toolbar", "bottom", "menu", "tab", "nav", "action"};
+            for (String k : chromeKeys) {
+                if (low.contains(k)) return true;
+            }
+        }
+        return false;
     }
 
     private String scanSubtreeForShareHints(android.view.View v, int[] budget) {
         if (v == null || budget[0] <= 0) return null;
         budget[0]--;
         try {
-            if (v instanceof android.widget.TextView) {
-                CharSequence t = ((android.widget.TextView) v).getText();
-                if (t != null && t.length() > 0 && t.length() <= 32) {
-                    String s = t.toString();
-                    String[] strictCn = {"屏幕共享", "共享屏幕", "正在观看", "共享中", "停止共享", "文档共享", "批注", "白板", "激光笔", "发起共享"};
-                    for (String k : strictCn) {
-                        if (s.contains(k)) return "txt:" + k;
-                    }
-                    String sLow = s.toLowerCase(java.util.Locale.US);
-                    String[] strictEn = {"screen share", "screen sharing", "stop sharing", "shared screen", "watching"};
-                    for (String k : strictEn) {
-                        if (sLow.contains(k)) return "txt:" + k;
+            String res = safeResName(v);
+            if (!isControlChromeView(v, res)) {
+                if (v instanceof android.widget.TextView) {
+                    CharSequence t = ((android.widget.TextView) v).getText();
+                    if (t != null && t.length() > 0 && t.length() <= 32) {
+                        String s = t.toString();
+                        String[] strictCn = {"正在观看", "共享中", "停止共享", "文档共享", "批注", "白板", "激光笔"};
+                        for (String k : strictCn) {
+                            if (s.contains(k)) return "txt:" + k;
+                        }
+                        String sLow = s.toLowerCase(java.util.Locale.US);
+                        String[] strictEn = {"screen share", "screen sharing", "stop sharing", "shared screen", "watching"};
+                        for (String k : strictEn) {
+                            if (sLow.contains(k)) return "txt:" + k;
+                        }
                     }
                 }
-            }
-            CharSequence desc = v.getContentDescription();
-            if (desc != null && desc.length() > 0 && desc.length() <= 32) {
-                String m = matchShareKeyword(desc.toString());
-                if (m != null) return "desc:" + m;
-            }
-            String res = safeResName(v);
-            if (!res.isEmpty()) {
-                String m = matchShareKeyword(res);
-                if (m != null) return "id:" + m;
+                CharSequence desc = v.getContentDescription();
+                if (desc != null && desc.length() > 0 && desc.length() <= 32) {
+                    String m = matchShareKeyword(desc.toString());
+                    if (m != null) return "desc:" + m;
+                }
+                if (!res.isEmpty()) {
+                    String m = matchShareKeyword(res);
+                    if (m != null) return "id:" + m;
+                }
             }
             if (v instanceof android.view.ViewGroup) {
                 android.view.ViewGroup g = (android.view.ViewGroup) v;
@@ -1494,11 +1596,13 @@ public class HookMain implements IXposedHookLoadPackage, IXposedHookZygoteInit {
         return null;
     }
 
-    private String findLocalPreviewReason(android.view.View view, android.view.View decorRoot) {
+    private String findLocalPreviewReason(android.view.View view, android.view.View decorRoot,
+                                          java.util.Map<android.view.View, Integer> videoCountInSubtree) {
         android.view.View cur = view;
         for (int depth = 0; cur != null && depth < 6; depth++) {
             try {
                 if (isPageBoundary(cur, decorRoot)) break;
+                if (cur != view && isMultiVideoAncestor(cur, videoCountInSubtree)) break;
                 String m = inspectViewSelfMetadata(cur, false);
                 if (m != null) return m;
             } catch (Throwable ignored) {}
